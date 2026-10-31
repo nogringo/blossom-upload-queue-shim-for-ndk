@@ -11,12 +11,17 @@ class SyncReport {
   /// [QueuedBlobUpload.resolutionError] while the server set is unresolved.
   final List<QueuedBlobUpload> failed;
 
+  /// Entries settled with at least one server refusing the blob for good. The
+  /// reason per server is in [QueuedBlobUpload.rejectedServers].
+  final List<QueuedBlobUpload> rejected;
+
   /// Entries left untouched because their account cannot sign right now.
   final List<QueuedBlobUpload> skipped;
 
   const SyncReport({
     required this.delivered,
     required this.failed,
+    required this.rejected,
     required this.skipped,
   });
 }

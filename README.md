@@ -15,7 +15,9 @@ perspective. This shim sits in front of `ndk.blossom.uploadBlob` and adds:
   delivery happens in the background and survives restarts.
 - **100 % delivery guarantee.** An entry is only marked `delivered` once
   *every* targeted server has returned `success: true`. Partial success keeps
-  the entry pending and retries the missing servers.
+  the entry pending and retries the missing servers. The one exception is a
+  server refusing the blob for good (too large, type not accepted): it is no
+  longer retried and the entry ends up `rejected`. See [Refusals](#refusals).
 - **Monotonic ack history.** A server that has acked never un-acks. A
   delivered entry never silently flips back to pending due to a transient
   server outage.
@@ -26,9 +28,9 @@ perspective. This shim sits in front of `ndk.blossom.uploadBlob` and adds:
 
 ```yaml
 dependencies:
-  blossom_upload_queue_shim_for_ndk: ^0.11.0
+  blossom_upload_queue_shim_for_ndk: ^0.12.0
   blossom_cache: ^0.5.0
-  ndk: ^0.10.0-dev.7
+  ndk: ^0.11.0-dev.2
   idb_shim: ^2.9.2
   sembast: ^3.8.7 # only to use SembastUploadQueueStore
 ```
@@ -111,15 +113,17 @@ them with `UrlSet.explicit([...])`, or describe them: see
 
 If a record with the same `sha256` **and** `pubkey` already exists, the server
 lists are merged. `deliveredAt` is preserved if every server in the merged list
-is already in the entry's ack set; otherwise the entry is demoted to pending so
-the missing servers get pushed. A `serverSet` still to look up always demotes
-it, until the set resolves.
+has already acked or refused the blob for good; otherwise the entry is demoted
+to pending so the missing servers get pushed. A `serverSet` still to look up
+always demotes it, until the set resolves.
 
 If no `contentType` is provided, the shim reads it from the cache descriptor.
 
 `pubkey` is optional and binds the entry to a nostr account: see
-[Account binding](#account-binding). Leave it out and the entry behaves exactly
-as it did before 0.5.0.
+[Account binding](#account-binding). Leave it out and NDK picks the identity at
+attempt time. Since NDK 0.11, that is the logged-in account on the servers an
+`AuthHandler` agrees to, or a throwaway key when there is no handler or no
+account.
 
 ### `enqueue(sha256:, serverSet:, contentType:, pubkey:)`
 
@@ -142,6 +146,8 @@ completes only when every attempt has finished, and returns a `SyncReport`:
 - `delivered`: every targeted server has acked.
 - `failed`: attempted, but at least one server still owes an ack. See
   `lastErrors`, or `resolutionError` while a server set is unresolved.
+- `rejected`: settled, but at least one server refused the blob for good. See
+  `rejectedServers`.
 - `skipped`: not attempted, because the entry's account cannot sign right now.
 
 At most `concurrency` entries are attempted at once, since each attempt loads
@@ -254,6 +260,9 @@ the next attempt consumes.
   to the entry, it joins the target list and the entry is demoted to pending
   until `s` acks. If `s` was already there, the historical state is preserved.
 
+Both forms clear the refusals of the servers they push to, so a server that
+refused the blob is tried again, and the entry is pending until it answers.
+
 `pubkey` must match the one the entry was queued with.
 
 ### Account binding
@@ -288,7 +297,7 @@ Blob bytes stay in the cache either way; only shim-owned pins are released.
 ### Pin ownership
 
 The shim pins the blob in the `BlossomCache` while an upload is pending and
-releases the pin on `delivered`. It pins under its own holder,
+releases the pin once the entry is settled, `delivered` or `rejected`. It pins under its own holder,
 `blossom_upload_queue_shim:<name>` where `<name>` is the store's `name`,
 suffixed with `:<pubkey>` for account-bound entries, so each record owns
 exactly one pin. **It never touches pins held by anyone else**: pin the blob
@@ -306,6 +315,28 @@ not affect the others. `firstSuccess` and `mirrorAfterSuccess` are
 deliberately not exposed: they would either fail to cover every target or
 introduce server-to-server dependencies that complicate the model.
 
+### Refusals
+
+A server answering 413 (too large) or 415 (type not accepted) would give the
+same answer on every attempt, so the shim stops sending it the blob. The server
+moves to `QueuedBlobUpload.rejectedServers`, with the `X-Reason` it gave if
+any. Every other failure stays retryable, 401, 402 and 403 included: the
+account or the server's terms may change.
+
+Once every server has acked or refused, the entry is settled. With at least
+one refusal its status is `rejected` rather than `delivered`: `deliveredAt` is
+set, the pin is released, the entry leaves `watchPending()`, and `sync()`
+reports it in `rejected`. `reupload()` tries refused servers again.
+
+Blobs of at least `checkUploadMinSize` bytes (1 MiB by default) are first
+checked with BUD-06 (`HEAD /upload`), so a server that would refuse one never
+receives its bytes. A server may also cut the connection on an oversized
+upload rather than answer it, and only the check catches that. It is a hint:
+a server without BUD-06, or a check that fails, lets the upload go ahead.
+`withNdk` uses `ndk.blossom.checkUpload`, which signs as the entry's account
+only if a server asks for it. With the default constructor, pass a
+`checkUploadFn`.
+
 ### What the shim does NOT do
 
 - **It never signs.** Whatever bytes you pass are forwarded as-is to
@@ -318,10 +349,10 @@ introduce server-to-server dependencies that complicate the model.
   breaking content-addressing. Hardcoded `false`.
 - **It never deletes records on its own.** Even after full delivery, the entry
   stays in the store until you call `remove()` or one of the `clear*` methods.
-- **It does not give up.** Without a `maxAttempts` knob, a deterministically
-  rejected upload (size too big for the server, blob type not allowed, etc.)
-  will retry forever with exponential backoff. Inspect
-  `QueuedBlobUpload.lastErrors` and call `remove()` if needed.
+- **It does not give up on other failures.** Only a refusal for good stops it
+  for a server: see [Refusals](#refusals). Anything else, such as a server
+  that is down or asks for payment, is retried forever with exponential
+  backoff. Inspect `QueuedBlobUpload.lastErrors` and call `remove()` if needed.
 
 ## Tuning
 
@@ -334,6 +365,7 @@ OfflineBlossomUpload.withNdk(
   initialBackoff: const Duration(seconds: 5),    // backoff floor
   maxBackoff: const Duration(minutes: 30),       // backoff ceiling
   perAttemptTimeout: const Duration(minutes: 5), // give up on a single NDK call after this
+  checkUploadMinSize: 1024 * 1024,               // BUD-06 check before sending blobs this big
 );
 ```
 

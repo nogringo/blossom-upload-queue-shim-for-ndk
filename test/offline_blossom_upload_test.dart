@@ -69,6 +69,64 @@ class FakeUploader {
     responders[server] = () =>
         BlobUploadResult(serverUrl: server, success: false, error: error);
   }
+
+  void answer(String server, int statusCode, {String? reason}) {
+    responders[server] = () => BlobUploadResult(
+      serverUrl: server,
+      success: false,
+      error: 'STATUS: $statusCode',
+      statusCode: statusCode,
+      reason: reason,
+    );
+  }
+}
+
+/// Answers BUD-06 checks with 200 unless told otherwise.
+class FakeChecker {
+  final Map<String, ({int statusCode, String? reason})> answers = {};
+
+  /// Throws on every call until cleared.
+  Object? error;
+
+  final List<
+    ({
+      String sha256,
+      int contentLength,
+      List<String> servers,
+      String? contentType,
+      String? pubkey,
+    })
+  >
+  calls = [];
+
+  BlobUploadCheckFn get fn =>
+      ({
+        required String sha256,
+        required int contentLength,
+        required List<String> serverUrls,
+        String? contentType,
+        String? pubkey,
+      }) async {
+        calls.add((
+          sha256: sha256,
+          contentLength: contentLength,
+          servers: List.of(serverUrls),
+          contentType: contentType,
+          pubkey: pubkey,
+        ));
+        if (error != null) throw error!;
+        return [
+          for (final s in serverUrls)
+            BlobUploadCheck(
+              serverUrl: s,
+              statusCode: answers[s]?.statusCode ?? 200,
+              reason: answers[s]?.reason,
+            ),
+        ];
+      };
+
+  void answer(String server, int statusCode, {String? reason}) =>
+      answers[server] = (statusCode: statusCode, reason: reason);
 }
 
 /// Answers kind 10063 lookups from a table, `unavailable` when absent.
@@ -1647,6 +1705,246 @@ void main() {
 
       await outbox.dispose();
       await withLookup.dispose();
+    });
+  });
+
+  group('refusals', () {
+    const a = 'https://a';
+    const b = 'https://b';
+    const alice = 'alice-pubkey';
+
+    OfflineBlossomUpload outboxFor(
+      FakeUploader fake, {
+      FakeChecker? checker,
+      int checkUploadMinSize = 0,
+    }) => OfflineBlossomUpload(
+      uploadFn: fake.fn,
+      checkUploadFn: checker?.fn,
+      checkUploadMinSize: checkUploadMinSize,
+      cache: cache,
+      store: store,
+    );
+
+    for (final status in [413, 415]) {
+      test('a $status refuses the server for good', () async {
+        final fake = FakeUploader()
+          ..ackAll([a])
+          ..answer(b, status, reason: 'no thanks');
+        final outbox = outboxFor(fake);
+
+        await outbox.enqueue(
+          sha256: _sha,
+          serverSet: const UrlSet.explicit([a, b]),
+        );
+        final report = await outbox.sync();
+
+        final entry = report.rejected.single;
+        expect(entry.status, BlobUploadStatus.rejected);
+        expect(entry.ackedServers, [a]);
+        expect(entry.rejectedServers, {b: 'HTTP $status: no thanks'});
+        expect(entry.lastErrors, isEmpty);
+        expect(entry.remainingServers, isEmpty);
+        expect((await cache.head(_sha))!.pinned, isFalse);
+        expect(await outbox.watchPending().first, isEmpty);
+
+        final again = await outbox.sync();
+        expect(again.rejected, isEmpty);
+        expect(fake.calls.length, 1, reason: 'a refusal is not retried');
+
+        await outbox.dispose();
+      });
+    }
+
+    test('any other status stays retryable', () async {
+      final fake = FakeUploader()..answer(a, 402);
+      final outbox = outboxFor(fake);
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      final report = await outbox.sync();
+
+      final entry = report.failed.single;
+      expect(entry.status, BlobUploadStatus.pending);
+      expect(entry.rejectedServers, isEmpty);
+      expect(entry.lastErrors[a], 'STATUS: 402');
+
+      await outbox.dispose();
+    });
+
+    test('a refusal without a reason keeps its status code', () async {
+      final fake = FakeUploader()..answer(a, 413);
+      final outbox = outboxFor(fake);
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      final report = await outbox.sync();
+
+      expect(report.rejected.single.rejectedServers, {a: 'HTTP 413'});
+
+      await outbox.dispose();
+    });
+
+    test('enqueue keeps a refusal', () async {
+      final fake = FakeUploader()..answer(a, 413);
+      final outbox = outboxFor(fake);
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      await outbox.sync();
+      final again = await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a]),
+      );
+      await outbox.sync();
+
+      expect(again.status, BlobUploadStatus.rejected);
+      expect((await cache.head(_sha))!.pinned, isFalse);
+      expect(fake.calls.length, 1);
+
+      await outbox.dispose();
+    });
+
+    test('reupload(sha, server:) tries a refused server again', () async {
+      final fake = FakeUploader()
+        ..ackAll([a])
+        ..answer(b, 413);
+      final outbox = outboxFor(fake);
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a, b]),
+      );
+      await outbox.sync();
+
+      fake.ackAll([b]);
+      final reopened = await outbox.reupload(_sha, server: b);
+      expect(reopened!.status, BlobUploadStatus.pending);
+      expect(reopened.rejectedServers, isEmpty);
+
+      final delivered = await _waitFor(
+        outbox,
+        _sha,
+        (r) => r.status == BlobUploadStatus.delivered,
+      );
+      expect(delivered.ackedServers, unorderedEquals([a, b]));
+      expect(fake.calls.last.servers, [b]);
+
+      await outbox.dispose();
+    });
+
+    test('reupload(sha) tries every refused server again', () async {
+      final fake = FakeUploader()
+        ..ackAll([a])
+        ..answer(b, 415);
+      final outbox = outboxFor(fake);
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a, b]),
+      );
+      await outbox.sync();
+
+      fake.ackAll([b]);
+      final reopened = await outbox.reupload(_sha);
+      expect(reopened!.status, BlobUploadStatus.pending);
+
+      final delivered = await _waitFor(
+        outbox,
+        _sha,
+        (r) => r.status == BlobUploadStatus.delivered,
+      );
+      expect(delivered.rejectedServers, isEmpty);
+      expect(fake.calls.last.servers, unorderedEquals([a, b]));
+
+      await outbox.dispose();
+    });
+
+    test('a server refusing the check never receives the blob', () async {
+      final fake = FakeUploader()..ackAll([a, b]);
+      final checker = FakeChecker()..answer(b, 413, reason: 'max 10 MB');
+      final outbox = outboxFor(fake, checker: checker);
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a, b]),
+        pubkey: alice,
+      );
+      final report = await outbox.sync();
+
+      final check = checker.calls.single;
+      expect(check.sha256, _sha);
+      expect(check.contentLength, _bytes().length);
+      expect(check.servers, [a, b]);
+      expect(check.contentType, 'image/png');
+      expect(check.pubkey, alice);
+      expect(fake.calls.single.servers, [a]);
+      expect(report.rejected.single.rejectedServers, {
+        b: 'HTTP 413: max 10 MB',
+      });
+
+      await outbox.dispose();
+    });
+
+    test('a refusal from every server skips the upload', () async {
+      final fake = FakeUploader()..ackAll([a]);
+      final checker = FakeChecker()..answer(a, 413);
+      final outbox = outboxFor(fake, checker: checker);
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      final report = await outbox.sync();
+
+      expect(fake.calls, isEmpty);
+      expect(report.rejected.single.attempts, 1);
+
+      await outbox.dispose();
+    });
+
+    test('an inconclusive check lets the upload go ahead', () async {
+      final fake = FakeUploader()..ackAll([a, b]);
+      final checker = FakeChecker()
+        ..answer(a, 404)
+        ..answer(b, 401);
+      final outbox = outboxFor(fake, checker: checker);
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a, b]),
+      );
+      final report = await outbox.sync();
+
+      expect(fake.calls.single.servers, [a, b]);
+      expect(report.delivered.single.sha256, _sha);
+
+      await outbox.dispose();
+    });
+
+    test('a failing check lets the upload go ahead', () async {
+      final fake = FakeUploader()..ackAll([a]);
+      final checker = FakeChecker()..error = StateError('offline');
+      final outbox = outboxFor(fake, checker: checker);
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      final report = await outbox.sync();
+
+      expect(checker.calls, hasLength(1));
+      expect(report.delivered.single.sha256, _sha);
+
+      await outbox.dispose();
+    });
+
+    test('blobs under checkUploadMinSize are not checked', () async {
+      final fake = FakeUploader()..ackAll([a]);
+      final checker = FakeChecker()..answer(a, 413);
+      final outbox = outboxFor(
+        fake,
+        checker: checker,
+        checkUploadMinSize: _bytes().length + 1,
+      );
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      final report = await outbox.sync();
+
+      expect(checker.calls, isEmpty);
+      expect(report.delivered.single.sha256, _sha);
+
+      await outbox.dispose();
     });
   });
 }

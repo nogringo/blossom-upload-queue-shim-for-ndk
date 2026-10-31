@@ -31,12 +31,30 @@ void main() {
       expect(r.remainingServers, ['https://a', 'https://c']);
     });
 
+    test('remainingServers excludes rejected', () {
+      final r = _base(
+        servers: const ['https://a', 'https://b'],
+      ).copyWith(rejectedServers: const {'https://a': 'HTTP 413'});
+      expect(r.remainingServers, ['https://b']);
+    });
+
     test('status reflects deliveredAt', () {
       final pending = _base();
       expect(pending.status, BlobUploadStatus.pending);
       expect(
         pending.copyWith(deliveredAt: 1).status,
         BlobUploadStatus.delivered,
+      );
+    });
+
+    test('status is rejected once settled with a refusal', () {
+      final refused = _base().copyWith(
+        rejectedServers: const {'https://a': 'HTTP 413'},
+      );
+      expect(refused.status, BlobUploadStatus.pending);
+      expect(
+        refused.copyWith(deliveredAt: 1).status,
+        BlobUploadStatus.rejected,
       );
     });
 
@@ -54,12 +72,14 @@ void main() {
         deliveredAt: null,
         createdAt: 50,
         forcedServers: const ['https://cdn.example'],
+        rejectedServers: const {'https://other.example': 'HTTP 415'},
       );
       final restored = QueuedBlobUpload.fromMap(original.toMap());
       expect(restored.sha256, original.sha256);
       expect(restored.contentType, original.contentType);
       expect(restored.servers, original.servers);
       expect(restored.lastErrors, original.lastErrors);
+      expect(restored.rejectedServers, original.rejectedServers);
       expect(restored.attempts, original.attempts);
       expect(restored.forcedServers, original.forcedServers);
     });
@@ -91,6 +111,11 @@ void main() {
       expect(restored.pendingServerSet, isNull);
       expect(restored.resolutionAttempts, 0);
       expect(restored.resolutionError, isNull);
+    });
+
+    test('fromMap reads records stored before refusals', () {
+      final map = _base().toMap()..remove('rejectedServers');
+      expect(QueuedBlobUpload.fromMap(map).rejectedServers, isEmpty);
     });
 
     test('copyWith clearDelivered forces null even when arg is non-null', () {

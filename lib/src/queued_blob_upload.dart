@@ -2,13 +2,19 @@ import 'package:url_set_for_ndk/url_set_for_ndk.dart';
 
 /// Status of a queued blob upload.
 enum BlobUploadStatus {
-  /// At least one targeted server has not acknowledged the upload yet.
+  /// At least one targeted server has neither acknowledged the upload nor
+  /// refused it for good yet.
   pending,
 
   /// Every server in `servers` has acknowledged the upload at least once.
   /// Monotonic: once a record reaches this state the shim never demotes it
   /// back to `pending` on its own.
   delivered,
+
+  /// Every server in `servers` has acknowledged the upload or refused it for
+  /// good, and at least one refused: see `rejectedServers`. Settled like
+  /// [delivered]: the shim stops attempting the entry and releases its pin.
+  rejected,
 }
 
 /// A single blob upload tracked by `OfflineBlossomUpload`.
@@ -57,6 +63,12 @@ class QueuedBlobUpload {
   /// Last error message seen per server still pending. Cleared on ack.
   final Map<String, String> lastErrors;
 
+  /// Servers that refused the blob for good, with their reason: an HTTP 413
+  /// (too large) or 415 (type not accepted), answered to the upload or to the
+  /// BUD-06 check before it. They are no longer attempted until `reupload`
+  /// clears the refusal.
+  final Map<String, String> rejectedServers;
+
   /// Number of delivery attempts that have completed (success or failure)
   /// since the record was created.
   final int attempts;
@@ -74,9 +86,10 @@ class QueuedBlobUpload {
   final int nextAttemptAt;
 
   /// Wall-clock millis (since epoch) of the first time every server in
-  /// [servers] had acknowledged the blob. Monotonic: once set, never cleared
-  /// by an attempt; only `reupload(sha, server: r)` with a brand-new server
-  /// (or `upload()` merging in an unacked server) clears it.
+  /// [servers] had acknowledged the blob or refused it for good. Monotonic:
+  /// once set, never cleared by an attempt; only `reupload` adding a server
+  /// or retrying a refused one (or `upload()` merging in a server still owed
+  /// an answer) clears it.
   final int? deliveredAt;
 
   /// Wall-clock millis (since epoch) when this record was first persisted.
@@ -108,6 +121,7 @@ class QueuedBlobUpload {
     this.pendingServerSet,
     this.resolutionAttempts = 0,
     this.resolutionError,
+    this.rejectedServers = const {},
   });
 
   /// The store key for this entry.
@@ -119,15 +133,21 @@ class QueuedBlobUpload {
   static String keyFor({required String sha256, String? pubkey}) =>
       pubkey == null ? sha256 : '$pubkey|$sha256';
 
-  /// `pending` while any server still owes an ack, otherwise `delivered`.
-  BlobUploadStatus get status => deliveredAt != null
+  /// `pending` while any server still owes an answer, then `rejected` if one
+  /// refused the blob for good, `delivered` otherwise.
+  BlobUploadStatus get status => deliveredAt == null
+      ? BlobUploadStatus.pending
+      : rejectedServers.isEmpty
       ? BlobUploadStatus.delivered
-      : BlobUploadStatus.pending;
+      : BlobUploadStatus.rejected;
 
-  /// Servers still owed an ack, i.e. [servers] minus [ackedServers].
+  /// Servers still owed an answer, i.e. [servers] minus [ackedServers] and
+  /// [rejectedServers].
   List<String> get remainingServers {
     final acked = ackedServers.toSet();
-    return servers.where((s) => !acked.contains(s)).toList(growable: false);
+    return servers
+        .where((s) => !acked.contains(s) && !rejectedServers.containsKey(s))
+        .toList(growable: false);
   }
 
   /// Returns a copy of this record with the given fields replaced.
@@ -141,6 +161,7 @@ class QueuedBlobUpload {
     List<String>? servers,
     List<String>? ackedServers,
     Map<String, String>? lastErrors,
+    Map<String, String>? rejectedServers,
     int? attempts,
     int? firstAttemptAt,
     int? lastAttemptAt,
@@ -163,6 +184,7 @@ class QueuedBlobUpload {
       servers: servers ?? this.servers,
       ackedServers: ackedServers ?? this.ackedServers,
       lastErrors: lastErrors ?? this.lastErrors,
+      rejectedServers: rejectedServers ?? this.rejectedServers,
       attempts: attempts ?? this.attempts,
       firstAttemptAt: firstAttemptAt ?? this.firstAttemptAt,
       lastAttemptAt: lastAttemptAt ?? this.lastAttemptAt,
@@ -191,6 +213,7 @@ class QueuedBlobUpload {
       'servers': servers,
       'ackedServers': ackedServers,
       'lastErrors': lastErrors,
+      'rejectedServers': rejectedServers,
       'attempts': attempts,
       'firstAttemptAt': firstAttemptAt,
       'lastAttemptAt': lastAttemptAt,
@@ -215,6 +238,11 @@ class QueuedBlobUpload {
       lastErrors: (map['lastErrors'] as Map).map(
         (k, v) => MapEntry(k as String, v as String),
       ),
+      rejectedServers:
+          (map['rejectedServers'] as Map?)?.map(
+            (k, v) => MapEntry(k as String, v as String),
+          ) ??
+          const {},
       attempts: map['attempts'] as int,
       firstAttemptAt: map['firstAttemptAt'] as int?,
       lastAttemptAt: map['lastAttemptAt'] as int?,

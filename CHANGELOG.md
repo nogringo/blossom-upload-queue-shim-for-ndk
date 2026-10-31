@@ -1,3 +1,24 @@
+## 0.12.0
+
+- **Breaking:** requires `ndk` 0.11 (`^0.11.0-dev.2`).
+- **Breaking:** a server answering 413 (too large) or 415 (type not accepted)
+  refuses the blob for good. It moves to `QueuedBlobUpload.rejectedServers`
+  and is no longer retried. Once every server has acked or refused, an entry
+  with a refusal settles with the new `BlobUploadStatus.rejected`: its
+  `deliveredAt` is set, its pin released, and it leaves `watchPending()`.
+  `SyncReport` gains `rejected`. Exhaustive switches on `BlobUploadStatus`
+  need the new case.
+- `reupload()` clears the refusals of the servers it pushes to, so they are
+  tried again.
+- Blobs of at least 1 MiB are first checked with BUD-06 (`HEAD /upload`), so a
+  server that would refuse one never receives its bytes. `withNdk` uses
+  `ndk.blossom.checkUpload`, which signs only if a server asks for it. The
+  default constructor takes a `checkUploadFn`. Both take `checkUploadMinSize`.
+- Account-less entries follow NDK 0.11: without an `AuthHandler`, NDK signs
+  their uploads with a throwaway key rather than the logged-in account. Pass a
+  `pubkey` to sign as an account.
+- Records stored by earlier versions load unchanged.
+
 ## 0.11.1
 
 - Accept `url_set_for_ndk` 0.2.0 alongside 0.1, so the queue can be used with

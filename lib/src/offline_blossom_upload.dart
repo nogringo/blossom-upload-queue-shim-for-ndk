@@ -36,6 +36,18 @@ typedef BlobUploadFn =
       String? pubkey,
     });
 
+/// Asks servers whether they would accept a blob before it is sent, as
+/// `Ndk.blossom.checkUpload` does (BUD-06). Like [BlobUploadFn], any
+/// authorization must be signed by [pubkey]'s account.
+typedef BlobUploadCheckFn =
+    Future<List<BlobUploadCheck>> Function({
+      required String sha256,
+      required int contentLength,
+      required List<String> serverUrls,
+      String? contentType,
+      String? pubkey,
+    });
+
 /// Whether [pubkey]'s signer is currently available, so an account-bound entry
 /// can be signed by its owner. Returning false defers the entry untouched
 /// rather than signing it with the wrong identity.
@@ -51,7 +63,7 @@ typedef CanSignForFn = bool Function(String pubkey);
 ///    pending.
 ///  - Delivery is guaranteed in the eventual sense: the shim keeps retrying
 ///    each `pending` entry until every server in [QueuedBlobUpload.servers]
-///    has acknowledged it.
+///    has acknowledged it or refused it for good, with an HTTP 413 or 415.
 ///  - Records are never auto-deleted. A delivered entry stays in the store
 ///    for manual `reupload` or inspection; `remove`, `clearLocalAccountData`
 ///    and `clearAllLocalData` are the only ways to remove entries.
@@ -60,6 +72,8 @@ typedef CanSignForFn = bool Function(String pubkey);
 ///    account cannot sign.
 class OfflineBlossomUpload {
   final BlobUploadFn _uploadFn;
+  final BlobUploadCheckFn? _checkUploadFn;
+  final int _checkUploadMinSize;
   final BlossomCache _cache;
   final UploadQueueStore _store;
   final Duration _tickInterval;
@@ -89,12 +103,16 @@ class OfflineBlossomUpload {
     required Duration initialBackoff,
     required Duration maxBackoff,
     required Duration perAttemptTimeout,
+    required int checkUploadMinSize,
+    BlobUploadCheckFn? checkUploadFn,
     Stream<bool>? onlineSignal,
     CanSignForFn? canSignFor,
     UrlListFn? serverListFn,
     Random? random,
     int Function()? now,
   }) : _uploadFn = uploadFn,
+       _checkUploadFn = checkUploadFn,
+       _checkUploadMinSize = checkUploadMinSize,
        _canSignFor = canSignFor,
        _serverListFn = serverListFn,
        _cache = cache,
@@ -124,6 +142,12 @@ class OfflineBlossomUpload {
   ///
   /// Pass [serverListFn] to queue entries whose `serverSet` needs a lookup,
   /// such as [UrlSet.blossom]. The worker calls it, never [enqueue].
+  ///
+  /// Pass [checkUploadFn] to ask the servers about blobs of at least
+  /// [checkUploadMinSize] bytes before sending them (BUD-06). A server that
+  /// refuses one for good then never receives its bytes. The check is only a
+  /// hint: when it fails, or a server does not support it, the upload goes
+  /// ahead.
   factory OfflineBlossomUpload({
     required BlobUploadFn uploadFn,
     required BlossomCache cache,
@@ -132,6 +156,8 @@ class OfflineBlossomUpload {
     Duration initialBackoff = const Duration(seconds: 5),
     Duration maxBackoff = const Duration(minutes: 30),
     Duration perAttemptTimeout = const Duration(minutes: 5),
+    BlobUploadCheckFn? checkUploadFn,
+    int checkUploadMinSize = 1024 * 1024,
     Stream<bool>? onlineSignal,
     CanSignForFn? canSignFor,
     UrlListFn? serverListFn,
@@ -146,6 +172,8 @@ class OfflineBlossomUpload {
       initialBackoff: initialBackoff,
       maxBackoff: maxBackoff,
       perAttemptTimeout: perAttemptTimeout,
+      checkUploadFn: checkUploadFn,
+      checkUploadMinSize: checkUploadMinSize,
       onlineSignal: onlineSignal,
       canSignFor: canSignFor,
       serverListFn: serverListFn,
@@ -170,7 +198,15 @@ class OfflineBlossomUpload {
   /// account is active still uploads under the queueing identity. If the
   /// account can no longer sign (logged out, or read-only), the entry is
   /// deferred rather than failed: NDK would otherwise throw
-  /// `BlossomAuthUnavailableException` and burn an attempt.
+  /// `BlossomAuthUnavailableException` and burn an attempt. Entries queued
+  /// without a `pubkey` leave the identity to NDK at attempt time: the
+  /// logged-in account on the servers an `AuthHandler` agrees to, a throwaway
+  /// key when there is no handler or no account.
+  ///
+  /// Blobs of at least [checkUploadMinSize] bytes are first checked with
+  /// `ndk.blossom.checkUpload` (BUD-06). The check signs as the entry's
+  /// account only if a server asks for it, and account-less entries check
+  /// anonymously, so it rarely costs a signature.
   ///
   /// A `serverSet` that needs a lookup reads kind 10063 through [ndk], cache
   /// first, on the owner's NIP-65 write relays and
@@ -184,6 +220,7 @@ class OfflineBlossomUpload {
     Duration initialBackoff = const Duration(seconds: 5),
     Duration maxBackoff = const Duration(minutes: 30),
     Duration perAttemptTimeout = const Duration(minutes: 5),
+    int checkUploadMinSize = 1024 * 1024,
     Iterable<String> serverListDiscoveryRelays = defaultIndexerRelays,
     Duration? serverListQueryTimeout,
   }) {
@@ -212,6 +249,24 @@ class OfflineBlossomUpload {
               null => null,
             },
           ),
+      checkUploadFn:
+          ({
+            required String sha256,
+            required int contentLength,
+            required List<String> serverUrls,
+            String? contentType,
+            String? pubkey,
+          }) => ndk.blossom.checkUpload(
+            sha256: sha256,
+            contentLength: contentLength,
+            serverUrls: serverUrls,
+            contentType: contentType,
+            auth: switch (ndk.accounts.accounts[pubkey]) {
+              final account? => AuthPolicy.allow(account),
+              null => const AuthPolicy.never(),
+            },
+          ),
+      checkUploadMinSize: checkUploadMinSize,
       canSignFor: (pubkey) =>
           ndk.accounts.accounts[pubkey]?.signer.canSign() ?? false,
       serverListFn: ndkUrlListFn(
@@ -283,7 +338,8 @@ class OfflineBlossomUpload {
   ///
   /// If a record with the same [sha256] and [pubkey] already exists, the
   /// servers [serverSet] lists are merged into it, a set to look up joins its
-  /// pending one, and it becomes due at once.
+  /// pending one, and it becomes due at once. A server that refused the blob
+  /// for good stays refused: [reupload] tries it again.
   Future<QueuedBlobUpload> enqueue({
     required String sha256,
     required UrlSet serverSet,
@@ -334,15 +390,19 @@ class OfflineBlossomUpload {
       final mergedSet = pending == null || pendingSet == null
           ? pending ?? pendingSet
           : UrlSet.union([pending, pendingSet]);
-      final fullyAcked =
+      final settled =
           mergedSet == null &&
-          mergedServers.every(existing.ackedServers.contains);
-      if (!fullyAcked) await _cache.pin(sha256, by: _holderFor(pubkey));
+          mergedServers.every(
+            (s) =>
+                existing.ackedServers.contains(s) ||
+                existing.rejectedServers.containsKey(s),
+          );
+      if (!settled) await _cache.pin(sha256, by: _holderFor(pubkey));
       record = existing.copyWith(
         servers: mergedServers,
         contentType: existing.contentType ?? effectiveContentType,
         nextAttemptAt: now,
-        clearDelivered: !fullyAcked,
+        clearDelivered: !settled,
         pendingServerSet: mergedSet,
         resolutionAttempts: pendingSet == null ? null : 0,
         clearResolutionError: pendingSet != null,
@@ -378,12 +438,13 @@ class OfflineBlossomUpload {
   ///
   /// - `server == null`: schedules an immediate attempt that pushes to every
   ///   server in the entry's `servers` list, including those already acked.
-  ///   `deliveredAt` is preserved.
+  ///   Refusals are cleared, so refusing servers are tried again.
+  ///   `deliveredAt` is preserved unless a server had refused.
   /// - `server != null`: adds [server] to the entry's `servers` list if
-  ///   absent, schedules an immediate one-shot push to that single server.
-  ///   If the server is new, `deliveredAt` is cleared (the entry can no
-  ///   longer claim 100% delivery until the new server acks); otherwise it
-  ///   is preserved.
+  ///   absent, clears its refusal, and schedules an immediate one-shot push
+  ///   to that single server. If the server is new or had refused,
+  ///   `deliveredAt` is cleared (the entry is pending again until the server
+  ///   answers); otherwise it is preserved.
   Future<QueuedBlobUpload?> reupload(
     String sha256, {
     String? server,
@@ -399,19 +460,23 @@ class OfflineBlossomUpload {
           forcedServers: current.servers.isEmpty
               ? null
               : List<String>.from(current.servers),
+          rejectedServers: const {},
           nextAttemptAt: now,
+          clearDelivered: current.rejectedServers.isNotEmpty,
         );
       }
       final normalized = _normalizeServer(server);
       final isNew = !current.servers.contains(normalized);
+      final wasRejected = current.rejectedServers.containsKey(normalized);
       final servers = isNew
           ? [...current.servers, normalized]
           : current.servers;
       return current.copyWith(
         servers: servers,
         forcedServers: [normalized],
+        rejectedServers: Map.of(current.rejectedServers)..remove(normalized),
         nextAttemptAt: now,
-        clearDelivered: isNew,
+        clearDelivered: isNew || wasRejected,
       );
     });
     if (updated == null) return null;
@@ -465,14 +530,21 @@ class OfflineBlossomUpload {
 
     final delivered = <QueuedBlobUpload>[];
     final failed = <QueuedBlobUpload>[];
+    final rejected = <QueuedBlobUpload>[];
     for (final record in attempted) {
       final current = await _store.get(record.key);
       if (current == null) continue;
-      (current.deliveredAt != null ? delivered : failed).add(current);
+      final bucket = switch (current.status) {
+        BlobUploadStatus.pending => failed,
+        BlobUploadStatus.delivered => delivered,
+        BlobUploadStatus.rejected => rejected,
+      };
+      bucket.add(current);
     }
     return SyncReport(
       delivered: delivered,
       failed: failed,
+      rejected: rejected,
       skipped: queued.where((r) => !_canSign(r)).toList(growable: false),
     );
   }
@@ -487,8 +559,8 @@ class OfflineBlossomUpload {
   Stream<QueuedBlobUpload?> watch(String sha256, {String? pubkey}) =>
       _store.watch(QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey));
 
-  /// Live snapshot of every record that has not been delivered yet, across all
-  /// accounts unless [pubkey] narrows it to one.
+  /// Live snapshot of every record still pending, across all accounts unless
+  /// [pubkey] narrows it to one.
   Stream<List<QueuedBlobUpload>> watchPending({String? pubkey}) =>
       _store.watchPending(pubkey: pubkey);
 
@@ -618,8 +690,7 @@ class OfflineBlossomUpload {
       final targets = record.forcedServers ?? record.remainingServers;
       if (targets.isEmpty) {
         await _store.update(key, (current) {
-          if (current.servers.every(current.ackedServers.contains) &&
-              current.deliveredAt == null) {
+          if (current.remainingServers.isEmpty && current.deliveredAt == null) {
             return current.copyWith(deliveredAt: _now());
           }
           return null;
@@ -628,54 +699,38 @@ class OfflineBlossomUpload {
         return;
       }
 
-      final bytes = await _cache.get(sha256);
-      if (bytes == null) {
-        await _store.update(key, (current) {
-          final newErrors = Map<String, String>.from(current.lastErrors);
-          for (final s in targets) {
-            if (!current.ackedServers.contains(s)) {
-              newErrors[s] = 'blob bytes missing from cache';
-            }
-          }
-          final attempts = current.attempts + 1;
-          final nextDelay = computeBackoff(
-            attempts: attempts,
-            initial: _initialBackoff,
-            max: _maxBackoff,
-            random: _random,
-          );
-          final nowMs = _now();
-          return current.copyWith(
-            lastErrors: newErrors,
-            attempts: attempts,
-            firstAttemptAt: current.firstAttemptAt ?? nowMs,
-            lastAttemptAt: nowMs,
-            nextAttemptAt: nowMs + nextDelay.inMilliseconds,
-            clearForcedServers: true,
-          );
-        });
-        return;
-      }
-
       final attemptStart = _now();
-      List<BlobUploadResult> results;
+      final refusals = await _refusalsBeforeUpload(record, targets);
+      final toSend = [
+        for (final target in targets)
+          if (!refusals.containsKey(target)) target,
+      ];
+
+      var results = const <BlobUploadResult>[];
       String? syncError;
-      try {
-        results = await _uploadFn(
-          data: bytes,
-          serverUrls: targets,
-          precomputedSha256: sha256,
-          contentType: record.contentType,
-          pubkey: pubkey,
-        ).timeout(_perAttemptTimeout, onTimeout: () => const []);
-      } catch (e) {
-        syncError = e.toString();
-        results = const [];
+      if (toSend.isNotEmpty) {
+        final bytes = await _cache.get(sha256);
+        if (bytes == null) {
+          syncError = 'blob bytes missing from cache';
+        } else {
+          try {
+            results = await _uploadFn(
+              data: bytes,
+              serverUrls: toSend,
+              precomputedSha256: sha256,
+              contentType: record.contentType,
+              pubkey: pubkey,
+            ).timeout(_perAttemptTimeout, onTimeout: () => const []);
+          } catch (e) {
+            syncError = e.toString();
+          }
+        }
       }
 
       await _store.update(key, (current) {
         final newAcked = Set<String>.from(current.ackedServers);
         final newErrors = Map<String, String>.from(current.lastErrors);
+        final newRejected = Map<String, String>.from(current.rejectedServers);
 
         final byUrl = <String, BlobUploadResult>{};
         for (final r in results) {
@@ -685,21 +740,30 @@ class OfflineBlossomUpload {
         for (final target in targets) {
           final r = byUrl[target];
           final alreadyAcked = current.ackedServers.contains(target);
+          final refusal =
+              refusals[target] ??
+              (r == null ? null : _permanentRefusal(r.statusCode, r.reason));
           if (r != null && r.success) {
             newAcked.add(target);
+            newErrors.remove(target);
+          } else if (!alreadyAcked && refusal != null) {
+            newRejected[target] = refusal;
             newErrors.remove(target);
           } else if (!alreadyAcked) {
             final msg = r == null
                 ? (syncError ?? 'no response (timeout or server unreachable)')
-                : (r.error ?? 'rejected');
+                : (r.error ?? 'upload failed');
             newErrors[target] = msg;
           }
         }
         for (final ok in newAcked) {
           newErrors.remove(ok);
+          newRejected.remove(ok);
         }
 
-        final delivered = current.servers.every(newAcked.contains);
+        final settled = current.servers.every(
+          (s) => newAcked.contains(s) || newRejected.containsKey(s),
+        );
         final attempts = current.attempts + 1;
         final nextDelay = computeBackoff(
           attempts: attempts,
@@ -711,13 +775,14 @@ class OfflineBlossomUpload {
         return current.copyWith(
           ackedServers: newAcked.toList(growable: false),
           lastErrors: newErrors,
+          rejectedServers: newRejected,
           attempts: attempts,
           firstAttemptAt: current.firstAttemptAt ?? attemptStart,
           lastAttemptAt: attemptStart,
-          nextAttemptAt: delivered
+          nextAttemptAt: settled
               ? attemptStart
               : _now() + nextDelay.inMilliseconds,
-          deliveredAt: delivered
+          deliveredAt: settled
               ? (current.deliveredAt ?? _now())
               : current.deliveredAt,
           clearForcedServers: true,
@@ -783,6 +848,46 @@ class OfflineBlossomUpload {
     });
     if (updated == null || updated.pendingServerSet != null) return null;
     return updated;
+  }
+
+  /// Asks [targets] about [record]'s blob before it is sent (BUD-06), and
+  /// returns the reason of each one refusing it for good. Any failure of the
+  /// check lets the upload go ahead.
+  Future<Map<String, String>> _refusalsBeforeUpload(
+    QueuedBlobUpload record,
+    List<String> targets,
+  ) async {
+    final checkUploadFn = _checkUploadFn;
+    if (checkUploadFn == null) return const {};
+    final descriptor = await _cache.head(record.sha256);
+    if (descriptor == null || descriptor.size < _checkUploadMinSize) {
+      return const {};
+    }
+    try {
+      final checks = await checkUploadFn(
+        sha256: record.sha256,
+        contentLength: descriptor.size,
+        serverUrls: targets,
+        contentType: record.contentType,
+        pubkey: record.pubkey,
+      ).timeout(_perAttemptTimeout);
+      return {
+        for (final check in checks)
+          _normalizeServer(check.serverUrl): ?_permanentRefusal(
+            check.statusCode,
+            check.reason,
+          ),
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Too large, or of a type the server does not take: the same blob gets the
+  /// same answer on every attempt. Any other status may change.
+  static String? _permanentRefusal(int? statusCode, String? reason) {
+    if (statusCode != 413 && statusCode != 415) return null;
+    return reason == null ? 'HTTP $statusCode' : 'HTTP $statusCode: $reason';
   }
 
   Future<UrlResolution> _resolve(UrlSet set) async {
