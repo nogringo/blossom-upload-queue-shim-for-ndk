@@ -63,6 +63,7 @@ String authorizationHeader(Nip01Event event) {
 }
 
 /// Asks [server] whether it would accept the blob, before sending it (BUD-06).
+/// Completing [abort] aborts the request.
 Future<BlossomAnswer> checkUpload(
   http.Client client,
   String server, {
@@ -70,19 +71,23 @@ Future<BlossomAnswer> checkUpload(
   required int size,
   required String authorization,
   String? contentType,
+  Future<void>? abort,
 }) => _answer(
-  () => client.head(
-    Uri.parse('$server/upload'),
-    headers: {
+  client,
+  http.AbortableRequest(
+      'HEAD',
+      Uri.parse('$server/upload'),
+      abortTrigger: abort,
+    )
+    ..headers.addAll({
       'Authorization': authorization,
       'X-SHA-256': sha256,
       'X-Content-Length': '$size',
       'X-Content-Type': ?contentType,
-    },
-  ),
+    }),
 );
 
-/// Sends the blob to [server] (BUD-02).
+/// Sends the blob to [server] (BUD-02). Completing [abort] aborts the request.
 Future<BlossomAnswer> upload(
   http.Client client,
   String server, {
@@ -90,21 +95,24 @@ Future<BlossomAnswer> upload(
   required String sha256,
   required String authorization,
   String? contentType,
+  Future<void>? abort,
 }) => _answer(
-  () => client.put(
-    Uri.parse('$server/upload'),
-    headers: {
+  client,
+  http.AbortableRequest('PUT', Uri.parse('$server/upload'), abortTrigger: abort)
+    ..headers.addAll({
       'Authorization': authorization,
       'X-SHA-256': sha256,
       'Content-Type': ?contentType,
-    },
-    body: bytes,
-  ),
+    })
+    ..bodyBytes = bytes,
 );
 
-Future<BlossomAnswer> _answer(Future<http.Response> Function() send) async {
+Future<BlossomAnswer> _answer(
+  http.Client client,
+  http.BaseRequest request,
+) async {
   try {
-    final response = await send();
+    final response = await http.Response.fromStream(await client.send(request));
     return BlossomAnswer(
       statusCode: response.statusCode,
       reason: response.headers['x-reason'],

@@ -47,6 +47,10 @@ typedef CanSignForFn = bool Function(String pubkey);
 ///    key.
 ///  - The shim talks to the servers itself: BUD-06 `HEAD /upload`, then
 ///    BUD-02 `PUT /upload`, authorized by one kind 24242 event per attempt.
+///  - Neither the signature nor the upload has a timeout: a remote signer may
+///    wait on its user, and a slow link may take hours. An upload ends when
+///    the network fails it, or when [remove], a `clear*` method or [dispose]
+///    aborts it. Each server's answer is saved as soon as it comes back.
 class OfflineBlossomUpload {
   final http.Client _httpClient;
   final bool _ownsHttpClient;
@@ -57,7 +61,7 @@ class OfflineBlossomUpload {
   final Duration _tickInterval;
   final Duration _initialBackoff;
   final Duration _maxBackoff;
-  final Duration _perAttemptTimeout;
+  final Duration _checkUploadTimeout;
   final Random _random;
   final int Function() _now;
   final Stream<bool>? _onlineSignal;
@@ -69,6 +73,7 @@ class OfflineBlossomUpload {
   StreamSubscription<bool>? _onlineSub;
   bool _isOnline = true;
   final Map<String, Future<void>> _inFlight = <String, Future<void>>{};
+  final Map<String, Completer<void>> _cancellations = {};
   bool _disposed = false;
   final Completer<void> _disposal = Completer<void>();
   late final Future<void> _legacyPinsMigrated = _migrateLegacyPins();
@@ -79,7 +84,7 @@ class OfflineBlossomUpload {
     required Duration tickInterval,
     required Duration initialBackoff,
     required Duration maxBackoff,
-    required Duration perAttemptTimeout,
+    required Duration checkUploadTimeout,
     required int checkUploadMinSize,
     http.Client? httpClient,
     SignEventFn? signEvent,
@@ -100,7 +105,7 @@ class OfflineBlossomUpload {
        _tickInterval = tickInterval,
        _initialBackoff = initialBackoff,
        _maxBackoff = maxBackoff,
-       _perAttemptTimeout = perAttemptTimeout,
+       _checkUploadTimeout = checkUploadTimeout,
        _onlineSignal = onlineSignal,
        _random = random ?? Random(),
        _now = now ?? (() => DateTime.now().millisecondsSinceEpoch);
@@ -130,8 +135,9 @@ class OfflineBlossomUpload {
   ///
   /// Blobs of at least [checkUploadMinSize] bytes are first checked with
   /// BUD-06 (`HEAD /upload`), so a server that refuses one for good never
-  /// receives its bytes. The check is only a hint: when it fails, or a server
-  /// does not support it, the upload goes ahead.
+  /// receives its bytes. The check is only a hint: when it fails, gets no
+  /// answer within [checkUploadTimeout], or a server does not support it, the
+  /// upload goes ahead.
   factory OfflineBlossomUpload({
     required BlossomCache cache,
     required UploadQueueStore store,
@@ -140,7 +146,7 @@ class OfflineBlossomUpload {
     Duration tickInterval = const Duration(seconds: 30),
     Duration initialBackoff = const Duration(seconds: 5),
     Duration maxBackoff = const Duration(minutes: 30),
-    Duration perAttemptTimeout = const Duration(minutes: 5),
+    Duration checkUploadTimeout = const Duration(seconds: 30),
     int checkUploadMinSize = 1024 * 1024,
     Stream<bool>? onlineSignal,
     CanSignForFn? canSignFor,
@@ -156,7 +162,7 @@ class OfflineBlossomUpload {
       tickInterval: tickInterval,
       initialBackoff: initialBackoff,
       maxBackoff: maxBackoff,
-      perAttemptTimeout: perAttemptTimeout,
+      checkUploadTimeout: checkUploadTimeout,
       checkUploadMinSize: checkUploadMinSize,
       onlineSignal: onlineSignal,
       canSignFor: canSignFor,
@@ -197,7 +203,7 @@ class OfflineBlossomUpload {
     Duration tickInterval = const Duration(seconds: 30),
     Duration initialBackoff = const Duration(seconds: 5),
     Duration maxBackoff = const Duration(minutes: 30),
-    Duration perAttemptTimeout = const Duration(minutes: 5),
+    Duration checkUploadTimeout = const Duration(seconds: 30),
     int checkUploadMinSize = 1024 * 1024,
     Iterable<String> serverListDiscoveryRelays = defaultIndexerRelays,
     Duration? serverListQueryTimeout,
@@ -227,7 +233,7 @@ class OfflineBlossomUpload {
       tickInterval: tickInterval,
       initialBackoff: initialBackoff,
       maxBackoff: maxBackoff,
-      perAttemptTimeout: perAttemptTimeout,
+      checkUploadTimeout: checkUploadTimeout,
       onlineSignal: onlineSignal,
     );
   }
@@ -520,14 +526,14 @@ class OfflineBlossomUpload {
 
   /// Deletes the record for [sha256] under [pubkey], delivered or not, and
   /// releases the pin the shim held for it. The blob bytes stay in the cache.
-  /// Does nothing if no such record exists. An attempt already in flight may
-  /// still reach its servers, but does not bring the record back.
+  /// Does nothing if no such record exists. An attempt already in flight is
+  /// aborted, and does not bring the record back.
   Future<void> remove(String sha256, {String? pubkey}) async {
     _ensureNotDisposed();
     await _legacyPinsMigrated;
-    await _store.deleteKeys([
-      QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey),
-    ]);
+    final key = QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey);
+    await _store.deleteKeys([key]);
+    _cancel([key]);
     await _cache.unpin(sha256, by: _holderFor(pubkey));
   }
 
@@ -541,7 +547,9 @@ class OfflineBlossomUpload {
     _ensureNotDisposed();
     await _legacyPinsMigrated;
     final doomed = await _store.findByPubkey(pubkey);
-    await _store.deleteKeys(doomed.map((r) => r.key).toList(growable: false));
+    final keys = doomed.map((r) => r.key).toList(growable: false);
+    await _store.deleteKeys(keys);
+    _cancel(keys);
     await _cache.unpinAll(_holderFor(pubkey));
   }
 
@@ -552,6 +560,7 @@ class OfflineBlossomUpload {
     await _legacyPinsMigrated;
     final all = await _store.findAll();
     await _store.deleteAll();
+    _cancel([..._cancellations.keys]);
     for (final pubkey in all.map((r) => r.pubkey).toSet()) {
       await _cache.unpinAll(_holderFor(pubkey));
     }
@@ -570,10 +579,12 @@ class OfflineBlossomUpload {
     _periodicTick();
   }
 
-  /// Stops the retry timer, cancels the connectivity subscription, and waits
-  /// for any in-flight attempt to finish so the caller can safely close the
-  /// underlying queue store and Blossom cache. Closes the HTTP client if the
-  /// shim opened it.
+  /// Stops the retry timer, cancels the connectivity subscription, aborts the
+  /// attempts in flight, and waits for them to wind down so the caller can
+  /// safely close the underlying queue store and Blossom cache. A signature
+  /// still pending is not waited for. An aborted attempt does not count:
+  /// the answers it got are kept, and the entry stays due. Closes the HTTP
+  /// client if the shim opened it.
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -582,6 +593,7 @@ class OfflineBlossomUpload {
     _tickTimer = null;
     await _onlineSub?.cancel();
     _onlineSub = null;
+    _cancel([..._cancellations.keys]);
     if (_inFlight.isNotEmpty) {
       await Future.wait(_inFlight.values);
     }
@@ -621,6 +633,8 @@ class OfflineBlossomUpload {
     if (_inFlight.containsKey(key)) return;
     final completer = Completer<void>();
     _inFlight[key] = completer.future;
+    final cancellation = Completer<void>();
+    _cancellations[key] = cancellation;
 
     try {
       await _legacyPinsMigrated;
@@ -650,66 +664,61 @@ class OfflineBlossomUpload {
       }
 
       final attemptStart = _now();
-      var answers = const <String, blossom.BlossomAnswer>{};
+      final answered = <String>{};
       String? attemptError;
       final bytes = await _cache.get(record.sha256);
       if (bytes == null) {
         attemptError = 'blob bytes missing from cache';
       } else {
         try {
-          final authorization = await _authorize(record, targets);
-          final refusals = bytes.length < _checkUploadMinSize
-              ? const <String, blossom.BlossomAnswer>{}
+          final authorization = await _authorize(
+            record,
+            targets,
+            cancellation.future,
+          );
+          if (authorization == null) return;
+          final refused = bytes.length < _checkUploadMinSize
+              ? const <String>{}
               : await _refusalsBeforeUpload(
                   record,
                   targets,
                   bytes.length,
                   authorization,
+                  cancellation.future,
                 );
-          answers = {
-            ...refusals,
-            ...await _uploadTo(
-              [
-                for (final target in targets)
-                  if (!refusals.containsKey(target)) target,
-              ],
-              record,
-              bytes,
-              authorization,
-            ),
-          };
+          if (cancellation.isCompleted) return;
+          answered.addAll(refused);
+          final sending = [
+            for (final target in targets)
+              if (!refused.contains(target)) target,
+          ];
+          await _uploadTo(
+            sending,
+            record,
+            bytes,
+            authorization,
+            cancellation.future,
+          );
+          if (cancellation.isCompleted) return;
+          answered.addAll(sending);
         } catch (e) {
           attemptError = e.toString();
         }
       }
 
       await _store.update(key, (current) {
-        final newAcked = Set<String>.from(current.ackedServers);
         final newErrors = Map<String, String>.from(current.lastErrors);
-        final newRejected = Map<String, String>.from(current.rejectedServers);
-
         for (final target in targets) {
-          final answer = answers[target];
-          final alreadyAcked = current.ackedServers.contains(target);
-          final refusal = answer == null ? null : _permanentRefusal(answer);
-          if (answer != null && answer.isSuccess) {
-            newAcked.add(target);
-            newErrors.remove(target);
-          } else if (!alreadyAcked && refusal != null) {
-            newRejected[target] = refusal;
-            newErrors.remove(target);
-          } else if (!alreadyAcked) {
-            newErrors[target] =
-                answer?.toString() ?? attemptError ?? 'no answer';
+          if (!answered.contains(target) &&
+              !current.ackedServers.contains(target)) {
+            newErrors[target] = attemptError ?? 'no answer';
           }
-        }
-        for (final ok in newAcked) {
-          newErrors.remove(ok);
-          newRejected.remove(ok);
         }
 
         final settled = current.servers.every(
-          (s) => newAcked.contains(s) || newRejected.containsKey(s),
+          (s) =>
+              current.ackedServers.contains(s) ||
+              current.rejectedServers.containsKey(s),
         );
         final attempts = current.attempts + 1;
         final nextDelay = computeBackoff(
@@ -720,9 +729,7 @@ class OfflineBlossomUpload {
         );
 
         return current.copyWith(
-          ackedServers: newAcked.toList(growable: false),
           lastErrors: newErrors,
-          rejectedServers: newRejected,
           attempts: attempts,
           firstAttemptAt: current.firstAttemptAt ?? attemptStart,
           lastAttemptAt: attemptStart,
@@ -738,7 +745,17 @@ class OfflineBlossomUpload {
       await _releasePinIfDelivered(key);
     } finally {
       _inFlight.remove(key);
+      _cancellations.remove(key);
       completer.complete();
+    }
+  }
+
+  void _cancel(Iterable<String> keys) {
+    for (final key in keys) {
+      final cancellation = _cancellations[key];
+      if (cancellation != null && !cancellation.isCompleted) {
+        cancellation.complete();
+      }
     }
   }
 
@@ -797,11 +814,17 @@ class OfflineBlossomUpload {
     return updated;
   }
 
+  /// Covers a signer waiting on its user and an upload taking hours. The event
+  /// is scoped to the blob and its servers, so a replay can only send it there.
+  static const _authorizationValidity = Duration(days: 1);
+
   /// Signs the one kind 24242 event every request of this attempt carries, as
-  /// [record]'s account or as a throwaway key, and returns its header.
-  Future<String> _authorize(
+  /// [record]'s account or as a throwaway key, and returns its header. Returns
+  /// null when [cancelled] completes before the signer answers.
+  Future<String?> _authorize(
     QueuedBlobUpload record,
     List<String> targets,
+    Future<void> cancelled,
   ) async {
     final throwaway = record.pubkey == null
         ? Bip340.generatePrivateKey()
@@ -811,80 +834,140 @@ class OfflineBlossomUpload {
       sha256: record.sha256,
       servers: targets,
       createdAt: _now() ~/ 1000,
-      // Outlives the signature, the check and the upload, each bounded by
-      // the timeout.
-      validity: _perAttemptTimeout * 3,
+      validity: _authorizationValidity,
     );
     final signed = throwaway == null
-        ? await _signEvent!(event).timeout(_perAttemptTimeout)
+        ? await Future.any<Nip01Event?>([
+            _signEvent!(event),
+            cancelled.then((_) => null),
+          ])
         : await Bip340EventSigner(
             privateKey: throwaway.privateKey,
             publicKey: throwaway.publicKey,
           ).sign(event);
+    if (signed == null) return null;
     if (signed.pubKey != event.pubKey) {
       throw StateError('signed as ${signed.pubKey} instead of ${event.pubKey}');
     }
     return blossom.authorizationHeader(signed);
   }
 
-  /// Asks [targets] about [record]'s blob before it is sent (BUD-06), and
-  /// returns the answer of each one refusing it for good. Any other answer,
-  /// failure included, lets the upload go ahead.
-  Future<Map<String, blossom.BlossomAnswer>> _refusalsBeforeUpload(
+  /// Asks [targets] about [record]'s blob before it is sent (BUD-06), saves
+  /// the refusals for good, and returns the servers that refused. Any other
+  /// answer, failure or timeout included, lets the upload go ahead.
+  Future<Set<String>> _refusalsBeforeUpload(
     QueuedBlobUpload record,
     List<String> targets,
     int size,
     String authorization,
+    Future<void> cancelled,
   ) async {
     final answers = await Future.wait([
       for (final target in targets)
-        _bounded(
-          blossom.checkUpload(
+        _send(
+          (abort) => blossom.checkUpload(
             _httpClient,
             target,
             sha256: record.sha256,
             size: size,
             contentType: record.contentType,
             authorization: authorization,
+            abort: abort,
           ),
+          cancelled,
+          timeout: _checkUploadTimeout,
         ),
     ]);
-    return {
-      for (final (i, answer) in answers.indexed)
-        if (_permanentRefusal(answer) != null) targets[i]: answer,
-    };
+    final refused = <String>{};
+    for (final (i, answer) in answers.indexed) {
+      if (answer != null && _permanentRefusal(answer) != null) {
+        await _save(record.key, targets[i], answer);
+        refused.add(targets[i]);
+      }
+    }
+    return refused;
   }
 
-  Future<Map<String, blossom.BlossomAnswer>> _uploadTo(
+  Future<void> _uploadTo(
     List<String> servers,
     QueuedBlobUpload record,
     Uint8List bytes,
     String authorization,
-  ) async {
-    final answers = await Future.wait([
-      for (final server in servers)
-        _bounded(
-          blossom.upload(
-            _httpClient,
-            server,
-            bytes: bytes,
-            sha256: record.sha256,
-            contentType: record.contentType,
-            authorization: authorization,
-          ),
+    Future<void> cancelled,
+  ) => Future.wait([
+    for (final server in servers)
+      _send(
+        (abort) => blossom.upload(
+          _httpClient,
+          server,
+          bytes: bytes,
+          sha256: record.sha256,
+          contentType: record.contentType,
+          authorization: authorization,
+          abort: abort,
         ),
-    ]);
-    return Map.fromIterables(servers, answers);
+        cancelled,
+      ).then((answer) async {
+        if (answer != null) await _save(record.key, server, answer);
+      }),
+  ]);
+
+  /// Sends one request, aborted once [cancelled] completes or [timeout]
+  /// elapses. Resolves to null when cancelled. Stops waiting at that point
+  /// even for a client that ignores the abort.
+  Future<blossom.BlossomAnswer?> _send(
+    Future<blossom.BlossomAnswer> Function(Future<void> abort) request,
+    Future<void> cancelled, {
+    Duration? timeout,
+  }) {
+    final stop = Completer<blossom.BlossomAnswer?>();
+    void stopWith(blossom.BlossomAnswer? answer) {
+      if (!stop.isCompleted) stop.complete(answer);
+    }
+
+    final timer = timeout == null
+        ? null
+        : Timer(
+            timeout,
+            () => stopWith(
+              blossom.BlossomAnswer(
+                error: 'no answer within ${timeout.inSeconds}s',
+              ),
+            ),
+          );
+    cancelled.then((_) => stopWith(null));
+    return Future.any([
+      stop.future,
+      request(stop.future),
+    ]).whenComplete(() => timer?.cancel());
   }
 
-  Future<blossom.BlossomAnswer> _bounded(
-    Future<blossom.BlossomAnswer> request,
-  ) => request.timeout(
-    _perAttemptTimeout,
-    onTimeout: () => blossom.BlossomAnswer(
-      error: 'no answer within ${_perAttemptTimeout.inSeconds}s',
-    ),
-  );
+  /// Saves [server]'s answer as soon as it comes back, so a slower server
+  /// never holds back the others.
+  Future<void> _save(String key, String server, blossom.BlossomAnswer answer) =>
+      _store.update(key, (current) {
+        final errors = Map<String, String>.from(current.lastErrors);
+        final rejected = Map<String, String>.from(current.rejectedServers);
+        if (answer.isSuccess) {
+          return current.copyWith(
+            ackedServers: {
+              ...current.ackedServers,
+              server,
+            }.toList(growable: false),
+            lastErrors: errors..remove(server),
+            rejectedServers: rejected..remove(server),
+          );
+        }
+        if (current.ackedServers.contains(server)) return null;
+        final refusal = _permanentRefusal(answer);
+        if (refusal != null) {
+          rejected[server] = refusal;
+          errors.remove(server);
+        } else {
+          errors[server] = answer.toString();
+        }
+        return current.copyWith(lastErrors: errors, rejectedServers: rejected);
+      });
 
   /// Too large, or of a type the server does not take: the same blob gets the
   /// same answer on every attempt. Any other status may change.

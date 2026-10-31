@@ -285,8 +285,7 @@ and `enqueue()` with a `pubkey` throw `StateError`.
 ### Removing entries
 
 - `remove(sha256, pubkey:)` deletes that one record, delivered or not. An
-  attempt already in flight may still reach its servers, but the record stays
-  gone.
+  attempt already in flight is aborted, and the record stays gone.
 - `clearLocalAccountData(pubkey:)` deletes every record bound to that account,
   delivered or not. Other accounts and account-less records are untouched.
 - `clearAllLocalData()` deletes every record.
@@ -309,10 +308,10 @@ cache'`. The entry stays in the store; the network call is not made.
 ### What "success" means
 
 The full target set must ack. Each attempt sends the blob to every target at
-once, one request per server, so per-server failures do not affect the others,
-and a server that does not answer within `perAttemptTimeout` does not hold
-back those that did. The shim does not mirror (BUD-04) from one server to
-another: that would introduce server-to-server dependencies that complicate
+once, one request per server, so per-server failures do not affect the others.
+Each answer is saved as soon as it comes back, so a slow server does not hold
+back the acks of the others. The shim does not mirror (BUD-04) from one server
+to another: that would introduce server-to-server dependencies that complicate
 the model.
 
 ### Refusals
@@ -332,8 +331,9 @@ Blobs of at least `checkUploadMinSize` bytes (1 MiB by default) are first
 checked with BUD-06 (`HEAD /upload`), so a server that would refuse one never
 receives its bytes. A server may also cut the connection on an oversized
 upload rather than answer it, and only the check catches that. It is a hint:
-a server without BUD-06, or a check that fails, lets the upload go ahead. The
-check carries the same authorization as the upload, so it costs no extra
+a server without BUD-06, a check that fails, or one without an answer within
+`checkUploadTimeout` (30 s by default, then aborted) lets the upload go ahead.
+The check carries the same authorization as the upload, so it costs no extra
 signature.
 
 ### Requests
@@ -342,9 +342,9 @@ The shim talks to Blossom servers itself, over `package:http`, not through
 `ndk.blossom`. Each attempt:
 
 1. Signs one kind 24242 event (BUD-11): `t` set to `upload`, `x` set to the
-   blob's sha256, an `expiration`, and one `server` tag per target domain, so
-   the token is only valid for this blob on these servers. It travels in
-   `Authorization: Nostr <token>`, base64url without padding.
+   blob's sha256, an `expiration` 24 hours ahead, and one `server` tag per
+   target domain, so the token is only valid for this blob on these servers.
+   It travels in `Authorization: Nostr <token>`, base64url without padding.
 2. For a blob of at least `checkUploadMinSize` bytes, sends `HEAD /upload` to
    every target with `X-SHA-256`, `X-Content-Length` and `X-Content-Type`
    (BUD-06).
@@ -354,6 +354,14 @@ The shim talks to Blossom servers itself, over `package:http`, not through
 An account-bound entry is signed by its account, an account-less one by a key
 generated for that attempt. With a remote signer, that is one prompt per
 attempt, however many servers it reaches.
+
+Neither the signature nor the upload has a timeout. A remote signer may wait
+for its user to approve, and a slow link, such as Tor, may take hours to send
+a large blob: any deadline would assume a minimum speed nobody knows. An upload
+ends when the network fails it, or when `remove()`, a `clear*` method or
+`dispose()` aborts it. `dispose()` does not wait for a pending signature
+either. An attempt it aborts does not count: the answers it got are kept, and
+the entry stays due for the next launch.
 
 Pass an `httpClient` to either constructor to choose the transport, for
 instance one with a proxy or custom certificates. It stays yours to close. A
@@ -379,11 +387,11 @@ OfflineBlossomUpload.withNdk(
   ndk,
   cache: cache,
   store: SembastUploadQueueStore(db, storeName: 'blob_uploads'),
-  tickInterval: const Duration(seconds: 30),     // periodic retry scan
-  initialBackoff: const Duration(seconds: 5),    // backoff floor
-  maxBackoff: const Duration(minutes: 30),       // backoff ceiling
-  perAttemptTimeout: const Duration(minutes: 5), // give up on a single request after this
-  checkUploadMinSize: 1024 * 1024,               // BUD-06 check before sending blobs this big
+  tickInterval: const Duration(seconds: 30),       // periodic retry scan
+  initialBackoff: const Duration(seconds: 5),      // backoff floor
+  maxBackoff: const Duration(minutes: 30),         // backoff ceiling
+  checkUploadMinSize: 1024 * 1024,                 // BUD-06 check before sending blobs this big
+  checkUploadTimeout: const Duration(seconds: 30), // abort a BUD-06 check after this
 );
 ```
 

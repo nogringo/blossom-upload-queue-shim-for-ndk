@@ -16,8 +16,20 @@
   uploading under the wrong identity.
 - The upload sends `X-SHA-256`, so a server can refuse before reading the
   body.
-- `perAttemptTimeout` bounds each request. A server that does not answer in
-  time no longer discards the answers of the others.
+- **Breaking:** `perAttemptTimeout` is gone from both constructors. Neither
+  the signature nor the upload has a timeout any more: a remote signer may
+  wait for its user, and a slow link may take hours to send a large blob. The
+  BUD-06 check alone is bounded, by the new `checkUploadTimeout` (30 s by
+  default), and goes ahead with the upload when it runs out.
+- Requests are aborted rather than abandoned, so a stale upload no longer
+  keeps sending its bytes alongside the next attempt. `remove()` and the
+  `clear*` methods abort the attempts of the entries they delete. `dispose()`
+  aborts every attempt in flight and does not wait for a pending signature; an
+  attempt it aborts does not count, and the entry stays due.
+- Each server's answer is saved as soon as it comes back, so a slow server no
+  longer holds back the acks of the others.
+- The kind 24242 authorization expires 24 hours after it is created, instead
+  of 15 minutes.
 - **Breaking:** a server answering 413 (too large) or 415 (type not accepted)
   refuses the blob for good. It moves to `QueuedBlobUpload.rejectedServers`
   and is no longer retried. Once every server has acked or refused, an entry

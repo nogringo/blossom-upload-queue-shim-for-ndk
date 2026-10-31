@@ -49,14 +49,52 @@ class FakeBlossom {
   /// Awaited before a `PUT /upload` to that server is answered.
   Future<void> Function(String server)? beforeUpload;
 
+  /// Awaited before a `HEAD /upload` to that server is answered.
+  Future<void> Function(String server)? beforeCheck;
+
+  /// Requests aborted before they were answered, in order.
+  final List<http.Request> aborted = [];
+
   final List<http.Request> _uploads = [];
   final List<http.Request> _checks = [];
   final Set<String> _signed = {};
 
-  late final http.Client client = MockClient((request) async {
+  /// Honors `abortTrigger` the way `IOClient` and `BrowserClient` do.
+  late final http.Client client = MockClient.streaming((base, body) async {
+    final request = http.Request(base.method, base.url)
+      ..headers.addAll(base.headers)
+      ..bodyBytes = await body.toBytes();
+    final answer = Completer<http.Response>();
+    if (base case http.Abortable(:final abortTrigger?)) {
+      unawaited(
+        abortTrigger.whenComplete(() {
+          if (answer.isCompleted) return;
+          aborted.add(request);
+          answer.completeError(http.RequestAbortedException(base.url));
+        }),
+      );
+    }
+    _answer(request).then(
+      (response) {
+        if (!answer.isCompleted) answer.complete(response);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!answer.isCompleted) answer.completeError(error, stack);
+      },
+    );
+    final response = await answer.future;
+    return http.StreamedResponse(
+      http.ByteStream.fromBytes(response.bodyBytes),
+      response.statusCode,
+      headers: response.headers,
+    );
+  });
+
+  Future<http.Response> _answer(http.Request request) async {
     final server = request.url.toString().replaceFirst(RegExp(r'/upload$'), '');
     if (request.method == 'HEAD') {
       _checks.add(request);
+      await beforeCheck?.call(server);
       if (checkError != null) throw checkError!;
       return checkResponders[server]?.call() ?? http.Response('', 200);
     }
@@ -65,7 +103,7 @@ class FakeBlossom {
     final responder = responders[server];
     if (responder == null) throw http.ClientException('unreachable');
     return responder();
-  });
+  }
 
   SignEventFn get sign => (event) async {
     if (signError != null) throw signError!;
@@ -1217,7 +1255,7 @@ void main() {
       await outbox.dispose();
     });
 
-    test('an attempt in flight does not bring a removed record back', () async {
+    test('remove aborts an attempt in flight for good', () async {
       final gate = Completer<void>();
       final fake = FakeBlossom()
         ..ackAll(['https://a'])
@@ -1237,6 +1275,7 @@ void main() {
       gate.complete();
       await outbox.dispose();
 
+      expect(fake.aborted.single.method, 'PUT');
       expect(await outbox.get(_sha), isNull);
       expect((await cache.head(_sha))!.pinned, isFalse);
     });
@@ -1968,6 +2007,36 @@ void main() {
       await outbox.dispose();
     });
 
+    test(
+      'a check without an answer in time is aborted, not waited for',
+      () async {
+        final fake = FakeBlossom()
+          ..ackAll([a, b])
+          ..beforeCheck = (server) =>
+              server == b ? Completer<void>().future : Future.value();
+        final outbox = OfflineBlossomUpload(
+          httpClient: fake.client,
+          checkUploadMinSize: 0,
+          checkUploadTimeout: const Duration(milliseconds: 50),
+          cache: cache,
+          store: store,
+        );
+
+        await outbox.enqueue(
+          sha256: _sha,
+          serverSet: const UrlSet.explicit([a, b]),
+        );
+        final report = await outbox.sync();
+
+        expect(fake.aborted.single.method, 'HEAD');
+        expect(fake.aborted.single.url.toString(), '$b/upload');
+        expect(fake.calls.single.servers, [a, b]);
+        expect(report.delivered.single.sha256, _sha);
+
+        await outbox.dispose();
+      },
+    );
+
     test('blobs under checkUploadMinSize are not checked', () async {
       final fake = FakeBlossom()
         ..ackAll([a])
@@ -2020,7 +2089,7 @@ void main() {
         expect(attempt.authorization['tags'], [
           ['t', 'upload'],
           ['x', _sha],
-          ['expiration', '${1700000000 + 3 * 5 * 60}'],
+          ['expiration', '${1700000000 + 24 * 60 * 60}'],
           ['server', 'a'],
           ['server', 'b.example'],
         ]);
@@ -2100,7 +2169,42 @@ void main() {
       await outbox.dispose();
     });
 
-    test('a server that does not answer in time keeps the others', () async {
+    test('an ack is saved without waiting for a slower server', () async {
+      final gate = Completer<void>();
+      final fake = FakeBlossom()
+        ..ackAll([a, b])
+        ..beforeUpload = (server) => server == b ? gate.future : Future.value();
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.upload(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a, b]),
+      );
+      final partial = await _waitFor(
+        outbox,
+        _sha,
+        (r) => r.ackedServers.isNotEmpty,
+      );
+      expect(partial.ackedServers, [a]);
+      expect(partial.attempts, 0);
+
+      gate.complete();
+      final delivered = await _waitFor(
+        outbox,
+        _sha,
+        (r) => r.status == BlobUploadStatus.delivered,
+      );
+      expect(delivered.ackedServers, [a, b]);
+      expect(delivered.attempts, 1);
+
+      await outbox.dispose();
+    });
+
+    test('dispose aborts an upload without counting the attempt', () async {
       final fake = FakeBlossom()
         ..ackAll([a, b])
         ..beforeUpload = (server) =>
@@ -2109,20 +2213,55 @@ void main() {
         httpClient: fake.client,
         cache: cache,
         store: store,
-        perAttemptTimeout: const Duration(milliseconds: 50),
       );
 
-      await outbox.enqueue(
+      await outbox.upload(
         sha256: _sha,
         serverSet: const UrlSet.explicit([a, b]),
       );
-      final report = await outbox.sync();
+      await _waitFor(outbox, _sha, (r) => r.ackedServers.isNotEmpty);
+      await outbox.dispose().timeout(const Duration(seconds: 1));
 
-      final entry = report.failed.single;
+      expect(fake.aborted.single.url.toString(), '$b/upload');
+      final entry = (await outbox.get(_sha))!;
       expect(entry.ackedServers, [a]);
-      expect(entry.lastErrors[b], contains('no answer'));
+      expect(entry.lastErrors, isEmpty);
+      expect(entry.attempts, 0);
+    });
 
-      await outbox.dispose();
+    test('dispose does not wait for a client ignoring the abort', () async {
+      final outbox = OfflineBlossomUpload(
+        httpClient: MockClient((_) => Completer<http.Response>().future),
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.upload(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      await Future.delayed(const Duration(milliseconds: 20));
+      await outbox.dispose().timeout(const Duration(seconds: 1));
+
+      expect((await outbox.get(_sha))!.attempts, 0);
+    });
+
+    test('dispose does not wait for a pending signature', () async {
+      final fake = FakeBlossom()..ackAll([a]);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        signEvent: (_) => Completer<Nip01Event>().future,
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.upload(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a]),
+        pubkey: alice,
+      );
+      await Future.delayed(const Duration(milliseconds: 20));
+      await outbox.dispose().timeout(const Duration(seconds: 1));
+
+      expect(fake.calls, isEmpty);
+      expect((await outbox.get(_sha, pubkey: alice))!.attempts, 0);
     });
   });
 }
