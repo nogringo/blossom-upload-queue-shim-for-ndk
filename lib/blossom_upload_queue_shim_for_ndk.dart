@@ -1,7 +1,7 @@
-/// Offline-first shim around the [ndk](https://pub.dev/packages/ndk) package's
-/// Blossom upload use case.
+/// Offline-first Blossom upload queue for apps built on the
+/// [ndk](https://pub.dev/packages/ndk) package.
 ///
-/// Use [OfflineBlossomUpload.withNdk] to wrap an existing `Ndk` instance,
+/// Use [OfflineBlossomUpload.withNdk] to sign with an existing `Ndk` instance,
 /// persist per-upload metadata in an [UploadQueueStore], read blob bytes from
 /// a `BlossomCache`, and retry until every targeted server has acknowledged
 /// each blob or refused it for good. A sembast-backed store lives in
@@ -9,7 +9,7 @@
 library;
 
 export 'src/offline_blossom_upload.dart'
-    show BlobUploadCheckFn, BlobUploadFn, CanSignForFn, OfflineBlossomUpload;
+    show CanSignForFn, OfflineBlossomUpload, SignEventFn;
 export 'src/in_memory_upload_queue_store.dart' show InMemoryUploadQueueStore;
 export 'src/queued_blob_upload.dart' show BlobUploadStatus, QueuedBlobUpload;
 export 'src/sync_report.dart' show SyncReport;

@@ -4,8 +4,9 @@ import 'dart:typed_data';
 import 'package:blossom_cache/blossom_cache.dart';
 import 'package:blossom_upload_queue_shim_for_ndk/blossom_upload_queue_shim_for_ndk.dart';
 import 'package:blossom_upload_queue_shim_for_ndk/sembast_store.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:idb_shim/idb_client_memory.dart';
-import 'package:ndk/ndk.dart';
 import 'package:sembast/sembast_memory.dart';
 import 'package:test/test.dart';
 
@@ -206,17 +207,7 @@ void main() {
     await cache.put(Uint8List.fromList([1, 2, 3]), sha256: sha);
 
     final outbox = OfflineBlossomUpload(
-      uploadFn:
-          ({
-            required data,
-            required serverUrls,
-            required precomputedSha256,
-            contentType,
-            pubkey,
-          }) async => [
-            for (final s in serverUrls)
-              BlobUploadResult(serverUrl: s, success: true),
-          ],
+      httpClient: MockClient((_) async => http.Response('{}', 201)),
       cache: cache,
       store: InMemoryUploadQueueStore(),
     );

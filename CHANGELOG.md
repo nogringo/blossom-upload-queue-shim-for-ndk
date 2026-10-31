@@ -1,6 +1,23 @@
 ## 0.12.0
 
-- **Breaking:** requires `ndk` 0.11 (`^0.11.0-dev.2`).
+- **Breaking:** the shim uploads to Blossom servers itself, over
+  `package:http`, instead of through `ndk.blossom`. The default constructor
+  loses `uploadFn`, and the `BlobUploadFn` typedef is gone. It takes an
+  optional `httpClient` instead, and a `signEvent` to sign account-bound
+  entries: without one, `upload()` and `enqueue()` with a `pubkey` throw
+  `StateError`. `withNdk` keeps its signature, plus an optional `httpClient`.
+- Each attempt signs one kind 24242 event and sends it with every request of
+  the attempt. With a remote signer, that is one prompt per attempt. The event
+  carries `server` tags for the targeted domains and travels in base64url
+  without padding, as BUD-11 asks.
+- Account-less entries are always signed by a throwaway key, whether or not
+  an account is logged in to NDK.
+- A signature returned under another pubkey fails the attempt instead of
+  uploading under the wrong identity.
+- The upload sends `X-SHA-256`, so a server can refuse before reading the
+  body.
+- `perAttemptTimeout` bounds each request. A server that does not answer in
+  time no longer discards the answers of the others.
 - **Breaking:** a server answering 413 (too large) or 415 (type not accepted)
   refuses the blob for good. It moves to `QueuedBlobUpload.rejectedServers`
   and is no longer retried. Once every server has acked or refused, an entry
@@ -11,12 +28,8 @@
 - `reupload()` clears the refusals of the servers it pushes to, so they are
   tried again.
 - Blobs of at least 1 MiB are first checked with BUD-06 (`HEAD /upload`), so a
-  server that would refuse one never receives its bytes. `withNdk` uses
-  `ndk.blossom.checkUpload`, which signs only if a server asks for it. The
-  default constructor takes a `checkUploadFn`. Both take `checkUploadMinSize`.
-- Account-less entries follow NDK 0.11: without an `AuthHandler`, NDK signs
-  their uploads with a throwaway key rather than the logged-in account. Pass a
-  `pubkey` to sign as an account.
+  server that would refuse one never receives its bytes. Both constructors
+  take `checkUploadMinSize`.
 - Records stored by earlier versions load unchanged.
 
 ## 0.11.1

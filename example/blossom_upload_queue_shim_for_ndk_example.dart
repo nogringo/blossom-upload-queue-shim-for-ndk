@@ -18,13 +18,13 @@ Future<void> main() async {
   //    Native: idbFactorySembastIo. Tests: newIdbFactoryMemory().
   final cache = await IdbBlossomCache.open(factory: idbFactorySembastIo);
 
-  // 3. Build NDK as usual. The signer is configured on NDK itself. The shim
-  //    never signs.
+  // 3. Build NDK as usual. The accounts and their signers live in NDK: the
+  //    shim signs account-bound uploads with them.
   final ndk = Ndk(
     NdkConfig(eventVerifier: Bip340EventVerifier(), cache: MemCacheManager()),
   );
 
-  // 4. Wrap the Blossom upload use case.
+  // 4. Create the queue. It uploads to the servers itself.
   final outbox = OfflineBlossomUpload.withNdk(ndk, cache: cache, store: store);
   outbox.start();
 

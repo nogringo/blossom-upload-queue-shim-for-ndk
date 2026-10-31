@@ -1,12 +1,12 @@
 # blossom_upload_queue_shim_for_ndk
 
-Offline-first wrapper around the [`ndk`](https://pub.dev/packages/ndk) package's
-Blossom upload use case.
+Offline-first Blossom upload queue for apps built on the
+[`ndk`](https://pub.dev/packages/ndk) package.
 
-NDK's `blossom.uploadBlob` ships a blob to a set of Blossom servers and reports
-per-server results. If every server is unreachable (flaky network, app
-backgrounded, process killed mid-upload), the blob is gone from the caller's
-perspective. This shim sits in front of `ndk.blossom.uploadBlob` and adds:
+A plain Blossom upload ships a blob to a set of servers once. If every server
+is unreachable (flaky network, app backgrounded, process killed mid-upload),
+the blob is gone from the caller's perspective. This package uploads blobs to
+Blossom servers itself, signing with the accounts NDK holds, and adds:
 
 - **Local persistence first.** The queue entry is committed to a pluggable
   [queue store](#queue-storage) and the bytes are pinned in a
@@ -30,7 +30,7 @@ perspective. This shim sits in front of `ndk.blossom.uploadBlob` and adds:
 dependencies:
   blossom_upload_queue_shim_for_ndk: ^0.12.0
   blossom_cache: ^0.5.0
-  ndk: ^0.11.0-dev.2
+  ndk: '>=0.10.0-dev.7 <0.12.0'
   idb_shim: ^2.9.2
   sembast: ^3.8.7 # only to use SembastUploadQueueStore
 ```
@@ -120,10 +120,8 @@ always demotes it, until the set resolves.
 If no `contentType` is provided, the shim reads it from the cache descriptor.
 
 `pubkey` is optional and binds the entry to a nostr account: see
-[Account binding](#account-binding). Leave it out and NDK picks the identity at
-attempt time. Since NDK 0.11, that is the logged-in account on the servers an
-`AuthHandler` agrees to, or a throwaway key when there is no handler or no
-account.
+[Account binding](#account-binding). Leave it out and every attempt is signed
+by a throwaway key.
 
 ### `enqueue(sha256:, serverSet:, contentType:, pubkey:)`
 
@@ -236,7 +234,6 @@ constructor:
 
 ```dart
 OfflineBlossomUpload(
-  uploadFn: ...,
   cache: cache,
   store: store,
   onlineSignal: yourConnectivityStream, // true while online, false otherwise
@@ -273,15 +270,17 @@ Pass `pubkey` to `upload()` to bind an entry to a nostr account:
   accounts yields two independent entries. Account-less entries keep the bare
   `sha256` key, so existing databases keep working. `get()`, `watch()` and
   `reupload()` take an optional `pubkey`, `watchPending()` too.
-- Every attempt is signed by that account, passed to NDK as
-  `AuthPolicy.require`, which wins over the logged-in one. A retry firing
-  hours later still uploads under the queueing identity.
+- Every attempt is signed by that account (with `withNdk`, by its signer in
+  `ndk.accounts`), whoever is logged in. A retry firing hours later still
+  uploads under the queueing identity.
 - If that account can no longer sign (logged out, or read-only), the entry is
-  deferred untouched rather than counted as a failed attempt: NDK refuses to
-  upload with `BlossomAuthUnavailableException`.
+  deferred untouched rather than counted as a failed attempt.
+- A signature that comes back under another pubkey fails the attempt: the
+  blob is never sent under the wrong identity.
 
-With your own `uploadFn`, it receives the entry's `pubkey` and must sign with
-it; pass `canSignFor` to get the deferral.
+With the default constructor, pass `signEvent` to sign as the entry's
+`pubkey`, and `canSignFor` to get the deferral. Without `signEvent`, `upload()`
+and `enqueue()` with a `pubkey` throw `StateError`.
 
 ### Removing entries
 
@@ -309,11 +308,12 @@ cache'`. The entry stays in the store; the network call is not made.
 
 ### What "success" means
 
-The full target set must ack. The shim uses `UploadStrategy.allSimultaneous`
-internally so each server is attempted independently; per-server failures do
-not affect the others. `firstSuccess` and `mirrorAfterSuccess` are
-deliberately not exposed: they would either fail to cover every target or
-introduce server-to-server dependencies that complicate the model.
+The full target set must ack. Each attempt sends the blob to every target at
+once, one request per server, so per-server failures do not affect the others,
+and a server that does not answer within `perAttemptTimeout` does not hold
+back those that did. The shim does not mirror (BUD-04) from one server to
+another: that would introduce server-to-server dependencies that complicate
+the model.
 
 ### Refusals
 
@@ -332,21 +332,39 @@ Blobs of at least `checkUploadMinSize` bytes (1 MiB by default) are first
 checked with BUD-06 (`HEAD /upload`), so a server that would refuse one never
 receives its bytes. A server may also cut the connection on an oversized
 upload rather than answer it, and only the check catches that. It is a hint:
-a server without BUD-06, or a check that fails, lets the upload go ahead.
-`withNdk` uses `ndk.blossom.checkUpload`, which signs as the entry's account
-only if a server asks for it. With the default constructor, pass a
-`checkUploadFn`.
+a server without BUD-06, or a check that fails, lets the upload go ahead. The
+check carries the same authorization as the upload, so it costs no extra
+signature.
+
+### Requests
+
+The shim talks to Blossom servers itself, over `package:http`, not through
+`ndk.blossom`. Each attempt:
+
+1. Signs one kind 24242 event (BUD-11): `t` set to `upload`, `x` set to the
+   blob's sha256, an `expiration`, and one `server` tag per target domain, so
+   the token is only valid for this blob on these servers. It travels in
+   `Authorization: Nostr <token>`, base64url without padding.
+2. For a blob of at least `checkUploadMinSize` bytes, sends `HEAD /upload` to
+   every target with `X-SHA-256`, `X-Content-Length` and `X-Content-Type`
+   (BUD-06).
+3. Sends `PUT /upload` to the targets that did not refuse, with `X-SHA-256`
+   and `Content-Type` (BUD-02). Any 2xx is an ack.
+
+An account-bound entry is signed by its account, an account-less one by a key
+generated for that attempt. With a remote signer, that is one prompt per
+attempt, however many servers it reaches.
+
+Pass an `httpClient` to either constructor to choose the transport, for
+instance one with a proxy or custom certificates. It stays yours to close. A
+client the shim opened itself is closed by `dispose()`.
 
 ### What the shim does NOT do
 
-- **It never signs.** Whatever bytes you pass are forwarded as-is to
-  `ndk.blossom.uploadBlob`, which signs the BUD-01 authorization event. The
-  shim only picks *which* signer NDK uses, for entries queued with a `pubkey`.
 - **It never hashes.** The caller provides the sha256. The cache stores by
   that key. The shim queues by that key.
-- **It never requests server-side media optimisation.** `serverMediaOptimisation`
-  would re-encode the blob server-side and change the resulting sha256,
-  breaking content-addressing. Hardcoded `false`.
+- **It never uses BUD-05 `/media`.** The server would re-encode the blob and
+  change its sha256, breaking content-addressing.
 - **It never deletes records on its own.** Even after full delivery, the entry
   stays in the store until you call `remove()` or one of the `clear*` methods.
 - **It does not give up on other failures.** Only a refusal for good stops it
@@ -364,29 +382,21 @@ OfflineBlossomUpload.withNdk(
   tickInterval: const Duration(seconds: 30),     // periodic retry scan
   initialBackoff: const Duration(seconds: 5),    // backoff floor
   maxBackoff: const Duration(minutes: 30),       // backoff ceiling
-  perAttemptTimeout: const Duration(minutes: 5), // give up on a single NDK call after this
+  perAttemptTimeout: const Duration(minutes: 5), // give up on a single request after this
   checkUploadMinSize: 1024 * 1024,               // BUD-06 check before sending blobs this big
 );
 ```
 
 ## Testing your integration
 
-`OfflineBlossomUpload` is fully unit-testable without NDK or a database. Pass
-a custom `BlobUploadFn` to the default constructor:
+`OfflineBlossomUpload` is fully unit-testable without NDK, a network or a
+database. Pass a `MockClient` from `package:http/testing.dart` to the default
+constructor:
 
 ```dart
 final outbox = OfflineBlossomUpload(
-  uploadFn:
-      ({
-        required data,
-        required serverUrls,
-        required precomputedSha256,
-        contentType,
-        pubkey,
-      }) async => [
-        for (final s in serverUrls)
-          BlobUploadResult(serverUrl: s, success: true),
-      ],
+  httpClient: MockClient((request) async => http.Response('{}', 201)),
+  signEvent: (event) async => event.copyWith(sig: 'test'),
   cache: await IdbBlossomCache.open(factory: newIdbFactoryMemory()),
   store: InMemoryUploadQueueStore(),
 );

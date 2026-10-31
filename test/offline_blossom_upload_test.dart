@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:blossom_cache/blossom_cache.dart';
 import 'package:blossom_upload_queue_shim_for_ndk/blossom_upload_queue_shim_for_ndk.dart';
 import 'package:blossom_upload_queue_shim_for_ndk/sembast_store.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:idb_shim/idb_client_memory.dart' hide Database;
 import 'package:ndk/ndk.dart';
 import 'package:sembast/sembast_memory.dart';
@@ -16,117 +19,129 @@ const _shimHolder = 'blossom_upload_queue_shim:blob_uploads';
 
 Uint8List _bytes() => Uint8List.fromList(List<int>.generate(8, (i) => i));
 
-/// Records every call made to the fake upload function and lets the test
-/// dictate what each server should answer.
-class FakeUploader {
-  final Map<String, BlobUploadResult Function()> responders = {};
+/// The requests of one attempt, as the servers saw them: those carrying the
+/// same authorization, which the shim signs once per attempt.
+typedef FakeAttempt = ({
+  List<String> servers,
+  String? sha256,
+  String? contentType,
+  int? contentLength,
+  String? pubkey,
+  String header,
+  Map<String, dynamic> authorization,
+});
 
-  /// Throws on every call until cleared.
-  Object? syncError;
+/// A fake Blossom network behind [client], with a [sign] function that signs
+/// for any account.
+class FakeBlossom {
+  /// `PUT /upload` answers per server. A server without one is unreachable.
+  final Map<String, http.Response Function()> responders = {};
 
-  final List<
-    ({
-      Uint8List data,
-      List<String> servers,
-      String precomputedSha256,
-      String? contentType,
-      String? pubkey,
-    })
-  >
-  calls = [];
+  /// `HEAD /upload` answers per server, 200 when absent.
+  final Map<String, http.Response Function()> checkResponders = {};
 
-  BlobUploadFn get fn =>
-      ({
-        required Uint8List data,
-        required List<String> serverUrls,
-        required String precomputedSha256,
-        String? contentType,
-        String? pubkey,
-      }) async {
-        calls.add((
-          data: data,
-          servers: List.of(serverUrls),
-          precomputedSha256: precomputedSha256,
-          contentType: contentType,
-          pubkey: pubkey,
-        ));
-        if (syncError != null) throw syncError!;
-        final results = <BlobUploadResult>[];
-        for (final s in serverUrls) {
-          final responder = responders[s];
-          if (responder != null) results.add(responder());
-        }
-        return results;
-      };
+  /// Thrown by every `HEAD /upload` until cleared.
+  Object? checkError;
+
+  /// Thrown by [sign] until cleared.
+  Object? signError;
+
+  /// Awaited before a `PUT /upload` to that server is answered.
+  Future<void> Function(String server)? beforeUpload;
+
+  final List<http.Request> _uploads = [];
+  final List<http.Request> _checks = [];
+  final Set<String> _signed = {};
+
+  late final http.Client client = MockClient((request) async {
+    final server = request.url.toString().replaceFirst(RegExp(r'/upload$'), '');
+    if (request.method == 'HEAD') {
+      _checks.add(request);
+      if (checkError != null) throw checkError!;
+      return checkResponders[server]?.call() ?? http.Response('', 200);
+    }
+    _uploads.add(request);
+    await beforeUpload?.call(server);
+    final responder = responders[server];
+    if (responder == null) throw http.ClientException('unreachable');
+    return responder();
+  });
+
+  SignEventFn get sign => (event) async {
+    if (signError != null) throw signError!;
+    _signed.add(event.id);
+    return event.copyWith(sig: 'fake-sig');
+  };
+
+  /// Upload attempts, in order.
+  List<FakeAttempt> get calls => _attempts(_uploads);
+
+  /// BUD-06 check attempts, in order.
+  List<FakeAttempt> get checkCalls => _attempts(_checks);
 
   void ackAll(List<String> servers) {
     for (final s in servers) {
-      responders[s] = () => BlobUploadResult(serverUrl: s, success: true);
+      responders[s] = () => http.Response('{}', 201);
     }
   }
 
   void fail(String server, {String error = 'connection refused'}) {
-    responders[server] = () =>
-        BlobUploadResult(serverUrl: server, success: false, error: error);
+    responders[server] = () => throw http.ClientException(error);
   }
 
-  void answer(String server, int statusCode, {String? reason}) {
-    responders[server] = () => BlobUploadResult(
-      serverUrl: server,
-      success: false,
-      error: 'STATUS: $statusCode',
-      statusCode: statusCode,
-      reason: reason,
+  void answer(String server, int statusCode, {String? reason}) =>
+      responders[server] = () => _status(statusCode, reason);
+
+  void answerCheck(String server, int statusCode, {String? reason}) =>
+      checkResponders[server] = () => _status(statusCode, reason);
+
+  static http.Response _status(int statusCode, String? reason) =>
+      http.Response('', statusCode, headers: {'x-reason': ?reason});
+
+  List<FakeAttempt> _attempts(List<http.Request> requests) {
+    final byAuthorization = <String, List<http.Request>>{};
+    for (final request in requests) {
+      final id = decodeAuthorization(request)['id'] as String;
+      byAuthorization.putIfAbsent(id, () => []).add(request);
+    }
+    return [
+      for (final group in byAuthorization.values)
+        _attempt(group, decodeAuthorization(group.first)),
+    ];
+  }
+
+  FakeAttempt _attempt(
+    List<http.Request> group,
+    Map<String, dynamic> authorization,
+  ) {
+    final first = group.first;
+    final isCheck = first.method == 'HEAD';
+    return (
+      servers: [
+        for (final r in group)
+          r.url.toString().replaceFirst(RegExp(r'/upload$'), ''),
+      ],
+      sha256: first.headers['x-sha-256'],
+      contentType: isCheck
+          ? first.headers['x-content-type']
+          : first.headers['content-type'],
+      contentLength: isCheck
+          ? int.tryParse(first.headers['x-content-length'] ?? '')
+          : first.bodyBytes.length,
+      pubkey: _signed.contains(authorization['id'])
+          ? authorization['pubkey'] as String
+          : null,
+      header: first.headers['authorization']!,
+      authorization: authorization,
     );
   }
 }
 
-/// Answers BUD-06 checks with 200 unless told otherwise.
-class FakeChecker {
-  final Map<String, ({int statusCode, String? reason})> answers = {};
-
-  /// Throws on every call until cleared.
-  Object? error;
-
-  final List<
-    ({
-      String sha256,
-      int contentLength,
-      List<String> servers,
-      String? contentType,
-      String? pubkey,
-    })
-  >
-  calls = [];
-
-  BlobUploadCheckFn get fn =>
-      ({
-        required String sha256,
-        required int contentLength,
-        required List<String> serverUrls,
-        String? contentType,
-        String? pubkey,
-      }) async {
-        calls.add((
-          sha256: sha256,
-          contentLength: contentLength,
-          servers: List.of(serverUrls),
-          contentType: contentType,
-          pubkey: pubkey,
-        ));
-        if (error != null) throw error!;
-        return [
-          for (final s in serverUrls)
-            BlobUploadCheck(
-              serverUrl: s,
-              statusCode: answers[s]?.statusCode ?? 200,
-              reason: answers[s]?.reason,
-            ),
-        ];
-      };
-
-  void answer(String server, int statusCode, {String? reason}) =>
-      answers[server] = (statusCode: statusCode, reason: reason);
+/// The kind 24242 event in [request]'s `Authorization: Nostr` header.
+Map<String, dynamic> decodeAuthorization(http.BaseRequest request) {
+  final token = request.headers['authorization']!.substring('Nostr '.length);
+  return jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(token))))
+      as Map<String, dynamic>;
 }
 
 /// Answers kind 10063 lookups from a table, `unavailable` when absent.
@@ -186,10 +201,11 @@ void main() {
   test(
     'upload persists immediately and marks delivered once every server acks',
     () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a', 'https://b']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 10),
@@ -219,11 +235,12 @@ void main() {
   );
 
   test('partial success leaves remaining servers pending', () async {
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.ackAll(['https://a']);
     fake.fail('https://b', error: 'quota exceeded');
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(milliseconds: 5),
@@ -238,17 +255,18 @@ void main() {
     expect(pending.status, BlobUploadStatus.pending);
     expect(pending.ackedServers, ['https://a']);
     expect(pending.remainingServers, ['https://b']);
-    expect(pending.lastErrors['https://b'], 'quota exceeded');
+    expect(pending.lastErrors['https://b'], contains('quota exceeded'));
 
     await outbox.dispose();
   });
 
   test('retryNow only targets remaining servers', () async {
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.ackAll(['https://a']);
     fake.fail('https://b');
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(milliseconds: 1),
@@ -277,10 +295,11 @@ void main() {
   test(
     'reupload() forces a push to every server without losing acks or delivered status',
     () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a', 'https://b']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -333,10 +352,11 @@ void main() {
   test(
     'reupload(sha, server:) adds a new server and only pushes to it',
     () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -379,10 +399,11 @@ void main() {
   test(
     'reupload(sha, server:) on an already-acked server re-pushes without losing the ack',
     () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -421,7 +442,7 @@ void main() {
 
   test('upload() throws on empty servers', () async {
     final outbox = OfflineBlossomUpload(
-      uploadFn: FakeUploader().fn,
+      httpClient: FakeBlossom().client,
       cache: cache,
       store: store,
     );
@@ -434,7 +455,7 @@ void main() {
 
   test('upload() throws when the blob is not in the cache', () async {
     final outbox = OfflineBlossomUpload(
-      uploadFn: FakeUploader().fn,
+      httpClient: FakeBlossom().client,
       cache: cache,
       store: store,
     );
@@ -450,11 +471,12 @@ void main() {
   });
 
   test('duplicate upload() merges servers and rearms', () async {
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.ackAll(['https://a']);
     fake.fail('https://b');
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(milliseconds: 1),
@@ -479,10 +501,11 @@ void main() {
   test(
     'server URLs are normalized (case, trailing slash) on storage',
     () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://blob.example']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -502,32 +525,39 @@ void main() {
     },
   );
 
-  test(
-    'sync exception from uploader is recorded on remaining servers',
-    () async {
-      final fake = FakeUploader()..syncError = StateError('no signer');
-      final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
-        cache: cache,
-        store: store,
-        initialBackoff: const Duration(milliseconds: 1),
-      );
+  test('a signing failure is recorded on remaining servers', () async {
+    final fake = FakeBlossom()
+      ..ackAll(['https://a'])
+      ..signError = StateError('no signer');
+    final outbox = OfflineBlossomUpload(
+      httpClient: fake.client,
+      signEvent: fake.sign,
+      cache: cache,
+      store: store,
+      initialBackoff: const Duration(milliseconds: 1),
+    );
 
-      await outbox.upload(
-        sha256: _sha,
-        serverSet: const UrlSet.explicit(['https://a']),
-      );
-      final r = await _waitFor(outbox, _sha, (r) => r.attempts >= 1);
-      expect(r.status, BlobUploadStatus.pending);
-      expect(r.lastErrors['https://a'], contains('no signer'));
+    await outbox.upload(
+      sha256: _sha,
+      serverSet: const UrlSet.explicit(['https://a']),
+      pubkey: 'alice-pubkey',
+    );
+    final r = await _waitFor(
+      outbox,
+      _sha,
+      (r) => r.attempts >= 1,
+      pubkey: 'alice-pubkey',
+    );
+    expect(r.status, BlobUploadStatus.pending);
+    expect(r.lastErrors['https://a'], contains('no signer'));
+    expect(fake.calls, isEmpty);
 
-      await outbox.dispose();
-    },
-  );
+    await outbox.dispose();
+  });
 
   test('dispose() blocks further public calls', () async {
     final outbox = OfflineBlossomUpload(
-      uploadFn: FakeUploader().fn,
+      httpClient: FakeBlossom().client,
       cache: cache,
       store: store,
     );
@@ -545,10 +575,11 @@ void main() {
   test(
     'bytes evicted from cache mid-flight surface a "missing" error and keep pending',
     () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 5),
@@ -591,10 +622,11 @@ void main() {
   );
 
   test('shim pins on upload and unpins on delivered', () async {
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.ackAll(['https://a']);
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(milliseconds: 1),
@@ -619,10 +651,11 @@ void main() {
     // Caller pins before the shim ever sees the blob.
     await cache.pin(_sha);
 
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.ackAll(['https://a']);
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(milliseconds: 1),
@@ -639,10 +672,11 @@ void main() {
   });
 
   test('a caller pin applied after upload survives delivery', () async {
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.fail('https://a');
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(milliseconds: 1),
@@ -682,10 +716,11 @@ void main() {
     });
     await cache.pin(_sha);
 
-    final fake = FakeUploader();
+    final fake = FakeBlossom();
     fake.fail('https://a');
     final outbox = OfflineBlossomUpload(
-      uploadFn: fake.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       cache: cache,
       store: store,
       initialBackoff: const Duration(seconds: 30),
@@ -705,10 +740,11 @@ void main() {
     const bob = 'bob-pubkey';
 
     test('pubkey is persisted and forwarded to the uploader', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -738,10 +774,11 @@ void main() {
     });
 
     test('the same blob queued by two accounts yields two records', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a', 'https://b']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -771,10 +808,11 @@ void main() {
     });
 
     test('an entry whose account cannot sign is deferred untouched', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -803,11 +841,12 @@ void main() {
     });
 
     test('a deferred entry resumes once its account can sign again', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       var loggedIn = false;
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -839,10 +878,11 @@ void main() {
     });
 
     test('an account-less entry is attempted without a signer check', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(milliseconds: 1),
@@ -869,10 +909,11 @@ void main() {
     const bob = 'bob-pubkey';
 
     test('clearLocalAccountData only removes that account', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -907,10 +948,11 @@ void main() {
     });
 
     test('clearing one account keeps the pin a sibling still needs', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -944,11 +986,12 @@ void main() {
     test(
       'a delivered account does not unpin while another is pending',
       () async {
-        final fake = FakeUploader();
+        final fake = FakeBlossom();
         fake.ackAll(['https://a']);
         fake.fail('https://b');
         final outbox = OfflineBlossomUpload(
-          uploadFn: fake.fn,
+          httpClient: fake.client,
+          signEvent: fake.sign,
           cache: cache,
           store: store,
           initialBackoff: const Duration(seconds: 30),
@@ -982,10 +1025,11 @@ void main() {
     );
 
     test('both clear methods are idempotent', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -1010,10 +1054,11 @@ void main() {
     });
 
     test('clearAllLocalData empties the store and releases our pin', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -1045,10 +1090,11 @@ void main() {
     test('clearAllLocalData leaves a caller-owned pin alone', () async {
       await cache.pin(_sha);
 
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -1066,10 +1112,11 @@ void main() {
     });
 
     test('remove deletes a pending entry and releases our pin', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -1089,10 +1136,11 @@ void main() {
     });
 
     test('remove only touches the record it names', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(seconds: 30),
@@ -1127,10 +1175,11 @@ void main() {
     });
 
     test('remove deletes a delivered entry', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
       );
@@ -1154,7 +1203,7 @@ void main() {
     test('remove of a missing record leaves a caller pin alone', () async {
       await cache.pin(_sha);
       final outbox = OfflineBlossomUpload(
-        uploadFn: FakeUploader().fn,
+        httpClient: FakeBlossom().client,
         cache: cache,
         store: store,
       );
@@ -1170,21 +1219,11 @@ void main() {
 
     test('an attempt in flight does not bring a removed record back', () async {
       final gate = Completer<void>();
+      final fake = FakeBlossom()
+        ..ackAll(['https://a'])
+        ..beforeUpload = (_) => gate.future;
       final outbox = OfflineBlossomUpload(
-        uploadFn:
-            ({
-              required data,
-              required serverUrls,
-              required precomputedSha256,
-              contentType,
-              pubkey,
-            }) async {
-              await gate.future;
-              return [
-                for (final s in serverUrls)
-                  BlobUploadResult(serverUrl: s, success: true),
-              ];
-            },
+        httpClient: fake.client,
         cache: cache,
         store: store,
       );
@@ -1208,10 +1247,11 @@ void main() {
     const bob = 'bob-pubkey';
 
     test('enqueue persists and pins without attempting', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
       );
@@ -1231,10 +1271,11 @@ void main() {
     });
 
     test('sync delivers enqueued entries and reports them', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
       );
@@ -1258,10 +1299,11 @@ void main() {
     });
 
     test('sync ignores the backoff', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.fail('https://a');
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         initialBackoff: const Duration(minutes: 5),
@@ -1272,7 +1314,10 @@ void main() {
         serverSet: const UrlSet.explicit(['https://a']),
       );
       final first = await outbox.sync();
-      expect(first.failed.single.lastErrors['https://a'], 'connection refused');
+      expect(
+        first.failed.single.lastErrors['https://a'],
+        contains('connection refused'),
+      );
 
       fake.ackAll(['https://a']);
       final second = await outbox.sync();
@@ -1283,10 +1328,11 @@ void main() {
     });
 
     test('sync skips entries whose account cannot sign', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
         canSignFor: (pubkey) => pubkey == bob,
@@ -1313,10 +1359,11 @@ void main() {
     });
 
     test('sync(pubkey:) only attempts that account', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       fake.ackAll(['https://a']);
       final outbox = OfflineBlossomUpload(
-        uploadFn: fake.fn,
+        httpClient: fake.client,
+        signEvent: fake.sign,
         cache: cache,
         store: store,
       );
@@ -1341,23 +1388,15 @@ void main() {
     test('sync keeps at most `concurrency` attempts in flight', () async {
       var active = 0;
       var peak = 0;
+      final fake = FakeBlossom()
+        ..ackAll(['https://a'])
+        ..beforeUpload = (_) async {
+          if (++active > peak) peak = active;
+          await Future.delayed(const Duration(milliseconds: 5));
+          active--;
+        };
       final outbox = OfflineBlossomUpload(
-        uploadFn:
-            ({
-              required data,
-              required serverUrls,
-              required precomputedSha256,
-              contentType,
-              pubkey,
-            }) async {
-              if (++active > peak) peak = active;
-              await Future.delayed(const Duration(milliseconds: 5));
-              active--;
-              return [
-                for (final s in serverUrls)
-                  BlobUploadResult(serverUrl: s, success: true),
-              ];
-            },
+        httpClient: fake.client,
         cache: cache,
         store: store,
       );
@@ -1380,23 +1419,11 @@ void main() {
 
     test('sync waits for an attempt already in flight', () async {
       final gate = Completer<void>();
-      var calls = 0;
+      final fake = FakeBlossom()
+        ..ackAll(['https://a'])
+        ..beforeUpload = (_) => gate.future;
       final outbox = OfflineBlossomUpload(
-        uploadFn:
-            ({
-              required data,
-              required serverUrls,
-              required precomputedSha256,
-              contentType,
-              pubkey,
-            }) async {
-              calls++;
-              await gate.future;
-              return [
-                for (final s in serverUrls)
-                  BlobUploadResult(serverUrl: s, success: true),
-              ];
-            },
+        httpClient: fake.client,
         cache: cache,
         store: store,
       );
@@ -1411,14 +1438,18 @@ void main() {
       final report = await syncing;
 
       expect(report.delivered.single.sha256, _sha);
-      expect(calls, 1, reason: 'joining must not start a duplicate push');
+      expect(
+        fake.calls,
+        hasLength(1),
+        reason: 'joining must not start a duplicate push',
+      );
 
       await outbox.dispose();
     });
 
     test('sync rejects a concurrency below 1', () async {
       final outbox = OfflineBlossomUpload(
-        uploadFn: FakeUploader().fn,
+        httpClient: FakeBlossom().client,
         cache: cache,
         store: store,
       );
@@ -1430,9 +1461,10 @@ void main() {
   group('server sets', () {
     const alice = 'alice-pubkey';
 
-    OfflineBlossomUpload outboxFor(FakeUploader fake, FakeServerLists? lists) =>
+    OfflineBlossomUpload outboxFor(FakeBlossom fake, FakeServerLists? lists) =>
         OfflineBlossomUpload(
-          uploadFn: fake.fn,
+          httpClient: fake.client,
+          signEvent: fake.sign,
           serverListFn: lists?.fn,
           cache: cache,
           store: store,
@@ -1441,7 +1473,7 @@ void main() {
 
     test('persists unresolved and pinned without a lookup', () async {
       final lists = FakeServerLists()..gate = Completer<void>();
-      final fake = FakeUploader()..ackAll(['https://a']);
+      final fake = FakeBlossom()..ackAll(['https://a']);
       final outbox = outboxFor(fake, lists);
 
       final record = await outbox.enqueue(
@@ -1469,7 +1501,7 @@ void main() {
 
     test('an unavailable lookup backs off and is retried', () async {
       final lists = FakeServerLists();
-      final fake = FakeUploader()..ackAll(['https://a']);
+      final fake = FakeBlossom()..ackAll(['https://a']);
       final outbox = outboxFor(fake, lists);
 
       await outbox.enqueue(
@@ -1496,7 +1528,7 @@ void main() {
       final lists = FakeServerLists()
         ..set(alice, UrlListKind.outbox, const UrlListLookup.notFound())
         ..set(alice, UrlListKind.blossom, const UrlListLookup.notFound());
-      final fake = FakeUploader()..ackAll(['https://default']);
+      final fake = FakeBlossom()..ackAll(['https://default']);
       final outbox = outboxFor(fake, lists);
 
       await outbox.enqueue(
@@ -1516,7 +1548,7 @@ void main() {
       final lists = FakeServerLists()
         ..set(alice, UrlListKind.outbox, const UrlListLookup.notFound())
         ..set(alice, UrlListKind.blossom, const UrlListLookup.notFound());
-      final fake = FakeUploader()..ackAll(['https://a']);
+      final fake = FakeBlossom()..ackAll(['https://a']);
       final outbox = outboxFor(fake, lists);
 
       await outbox.enqueue(
@@ -1540,7 +1572,7 @@ void main() {
 
     test('freezes servers at the first resolution', () async {
       final lists = FakeServerLists()..servers(alice, ['https://a']);
-      final fake = FakeUploader()..fail('https://a');
+      final fake = FakeBlossom()..fail('https://a');
       final outbox = outboxFor(fake, lists);
 
       await outbox.enqueue(
@@ -1564,7 +1596,7 @@ void main() {
     test('a union with explicit servers resolves as a whole', () async {
       final lists = FakeServerLists()
         ..servers(alice, ['https://b', 'https://a']);
-      final fake = FakeUploader()..ackAll(['https://a', 'https://b']);
+      final fake = FakeBlossom()..ackAll(['https://a', 'https://b']);
       final outbox = outboxFor(fake, lists);
 
       final record = await outbox.enqueue(
@@ -1583,7 +1615,7 @@ void main() {
     });
 
     test('a set without lookup resolves at enqueue time', () async {
-      final fake = FakeUploader();
+      final fake = FakeBlossom();
       final outbox = outboxFor(fake, null);
 
       final record = await outbox.enqueue(
@@ -1601,7 +1633,7 @@ void main() {
 
     test('a new set on a delivered entry reopens it', () async {
       final lists = FakeServerLists()..servers(alice, ['https://b']);
-      final fake = FakeUploader()..ackAll(['https://a', 'https://b']);
+      final fake = FakeBlossom()..ackAll(['https://a', 'https://b']);
       final outbox = outboxFor(fake, lists);
 
       await outbox.enqueue(
@@ -1628,7 +1660,7 @@ void main() {
 
     test('a set already covered by acks delivers without uploading', () async {
       final lists = FakeServerLists()..servers(alice, ['https://a']);
-      final fake = FakeUploader()..ackAll(['https://a']);
+      final fake = FakeBlossom()..ackAll(['https://a']);
       final outbox = outboxFor(fake, lists);
 
       await outbox.enqueue(
@@ -1649,7 +1681,7 @@ void main() {
     });
 
     test('an unresolved set survives a restart', () async {
-      final fake = FakeUploader()..ackAll(['https://a']);
+      final fake = FakeBlossom()..ackAll(['https://a']);
       final first = outboxFor(fake, FakeServerLists());
       await first.enqueue(sha256: _sha, serverSet: const UrlSet.blossom(alice));
       await first.sync();
@@ -1667,7 +1699,7 @@ void main() {
 
     test('dispose abandons a resolution waiting on a lookup', () async {
       final lists = FakeServerLists()..gate = Completer<void>();
-      final outbox = outboxFor(FakeUploader(), lists);
+      final outbox = outboxFor(FakeBlossom(), lists);
 
       await outbox.upload(sha256: _sha, serverSet: const UrlSet.blossom(alice));
       while (lists.calls.isEmpty) {
@@ -1682,13 +1714,13 @@ void main() {
     });
 
     test('rejects invalid arguments', () async {
-      final outbox = outboxFor(FakeUploader(), null);
+      final outbox = outboxFor(FakeBlossom(), null);
       await expectLater(
         outbox.enqueue(sha256: _sha, serverSet: const UrlSet.blossom(alice)),
         throwsStateError,
       );
 
-      final withLookup = outboxFor(FakeUploader(), FakeServerLists());
+      final withLookup = outboxFor(FakeBlossom(), FakeServerLists());
       for (final serverSet in const [
         UrlSet.explicit([]),
         UrlSet.explicit(['', ' /']),
@@ -1714,12 +1746,11 @@ void main() {
     const alice = 'alice-pubkey';
 
     OfflineBlossomUpload outboxFor(
-      FakeUploader fake, {
-      FakeChecker? checker,
+      FakeBlossom fake, {
       int checkUploadMinSize = 0,
     }) => OfflineBlossomUpload(
-      uploadFn: fake.fn,
-      checkUploadFn: checker?.fn,
+      httpClient: fake.client,
+      signEvent: fake.sign,
       checkUploadMinSize: checkUploadMinSize,
       cache: cache,
       store: store,
@@ -1727,7 +1758,7 @@ void main() {
 
     for (final status in [413, 415]) {
       test('a $status refuses the server for good', () async {
-        final fake = FakeUploader()
+        final fake = FakeBlossom()
           ..ackAll([a])
           ..answer(b, status, reason: 'no thanks');
         final outbox = outboxFor(fake);
@@ -1756,7 +1787,7 @@ void main() {
     }
 
     test('any other status stays retryable', () async {
-      final fake = FakeUploader()..answer(a, 402);
+      final fake = FakeBlossom()..answer(a, 402);
       final outbox = outboxFor(fake);
 
       await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
@@ -1765,13 +1796,13 @@ void main() {
       final entry = report.failed.single;
       expect(entry.status, BlobUploadStatus.pending);
       expect(entry.rejectedServers, isEmpty);
-      expect(entry.lastErrors[a], 'STATUS: 402');
+      expect(entry.lastErrors[a], 'HTTP 402');
 
       await outbox.dispose();
     });
 
     test('a refusal without a reason keeps its status code', () async {
-      final fake = FakeUploader()..answer(a, 413);
+      final fake = FakeBlossom()..answer(a, 413);
       final outbox = outboxFor(fake);
 
       await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
@@ -1783,7 +1814,7 @@ void main() {
     });
 
     test('enqueue keeps a refusal', () async {
-      final fake = FakeUploader()..answer(a, 413);
+      final fake = FakeBlossom()..answer(a, 413);
       final outbox = outboxFor(fake);
 
       await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
@@ -1802,7 +1833,7 @@ void main() {
     });
 
     test('reupload(sha, server:) tries a refused server again', () async {
-      final fake = FakeUploader()
+      final fake = FakeBlossom()
         ..ackAll([a])
         ..answer(b, 413);
       final outbox = outboxFor(fake);
@@ -1830,7 +1861,7 @@ void main() {
     });
 
     test('reupload(sha) tries every refused server again', () async {
-      final fake = FakeUploader()
+      final fake = FakeBlossom()
         ..ackAll([a])
         ..answer(b, 415);
       final outbox = outboxFor(fake);
@@ -1857,9 +1888,10 @@ void main() {
     });
 
     test('a server refusing the check never receives the blob', () async {
-      final fake = FakeUploader()..ackAll([a, b]);
-      final checker = FakeChecker()..answer(b, 413, reason: 'max 10 MB');
-      final outbox = outboxFor(fake, checker: checker);
+      final fake = FakeBlossom()
+        ..ackAll([a, b])
+        ..answerCheck(b, 413, reason: 'max 10 MB');
+      final outbox = outboxFor(fake);
 
       await outbox.enqueue(
         sha256: _sha,
@@ -1868,13 +1900,18 @@ void main() {
       );
       final report = await outbox.sync();
 
-      final check = checker.calls.single;
+      final check = fake.checkCalls.single;
       expect(check.sha256, _sha);
       expect(check.contentLength, _bytes().length);
       expect(check.servers, [a, b]);
       expect(check.contentType, 'image/png');
       expect(check.pubkey, alice);
       expect(fake.calls.single.servers, [a]);
+      expect(
+        fake.calls.single.authorization,
+        check.authorization,
+        reason: 'one signature covers the check and the upload',
+      );
       expect(report.rejected.single.rejectedServers, {
         b: 'HTTP 413: max 10 MB',
       });
@@ -1883,9 +1920,10 @@ void main() {
     });
 
     test('a refusal from every server skips the upload', () async {
-      final fake = FakeUploader()..ackAll([a]);
-      final checker = FakeChecker()..answer(a, 413);
-      final outbox = outboxFor(fake, checker: checker);
+      final fake = FakeBlossom()
+        ..ackAll([a])
+        ..answerCheck(a, 413);
+      final outbox = outboxFor(fake);
 
       await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
       final report = await outbox.sync();
@@ -1897,11 +1935,11 @@ void main() {
     });
 
     test('an inconclusive check lets the upload go ahead', () async {
-      final fake = FakeUploader()..ackAll([a, b]);
-      final checker = FakeChecker()
-        ..answer(a, 404)
-        ..answer(b, 401);
-      final outbox = outboxFor(fake, checker: checker);
+      final fake = FakeBlossom()
+        ..ackAll([a, b])
+        ..answerCheck(a, 404)
+        ..answerCheck(b, 401);
+      final outbox = outboxFor(fake);
 
       await outbox.enqueue(
         sha256: _sha,
@@ -1916,33 +1954,173 @@ void main() {
     });
 
     test('a failing check lets the upload go ahead', () async {
-      final fake = FakeUploader()..ackAll([a]);
-      final checker = FakeChecker()..error = StateError('offline');
-      final outbox = outboxFor(fake, checker: checker);
+      final fake = FakeBlossom()
+        ..ackAll([a])
+        ..checkError = http.ClientException('offline');
+      final outbox = outboxFor(fake);
 
       await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
       final report = await outbox.sync();
 
-      expect(checker.calls, hasLength(1));
+      expect(fake.checkCalls, hasLength(1));
       expect(report.delivered.single.sha256, _sha);
 
       await outbox.dispose();
     });
 
     test('blobs under checkUploadMinSize are not checked', () async {
-      final fake = FakeUploader()..ackAll([a]);
-      final checker = FakeChecker()..answer(a, 413);
-      final outbox = outboxFor(
-        fake,
-        checker: checker,
-        checkUploadMinSize: _bytes().length + 1,
-      );
+      final fake = FakeBlossom()
+        ..ackAll([a])
+        ..answerCheck(a, 413);
+      final outbox = outboxFor(fake, checkUploadMinSize: _bytes().length + 1);
 
       await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
       final report = await outbox.sync();
 
-      expect(checker.calls, isEmpty);
+      expect(fake.checkCalls, isEmpty);
       expect(report.delivered.single.sha256, _sha);
+
+      await outbox.dispose();
+    });
+  });
+
+  group('blossom requests', () {
+    const a = 'https://a';
+    const b = 'https://b.example:8443';
+    const alice = 'alice-pubkey';
+
+    test(
+      'one BUD-11 authorization covers every server of an attempt',
+      () async {
+        final fake = FakeBlossom()..ackAll([a, b]);
+        final outbox = OfflineBlossomUpload(
+          httpClient: fake.client,
+          signEvent: fake.sign,
+          cache: cache,
+          store: store,
+          now: () => 1700000000000,
+        );
+
+        await outbox.enqueue(
+          sha256: _sha,
+          serverSet: const UrlSet.explicit([a, b]),
+          pubkey: alice,
+        );
+        await outbox.sync();
+
+        final attempt = fake.calls.single;
+        expect(attempt.servers, [a, b]);
+        expect(attempt.sha256, _sha);
+        expect(attempt.contentType, 'image/png');
+        expect(attempt.contentLength, _bytes().length);
+        expect(attempt.pubkey, alice);
+        expect(attempt.header, matches(RegExp(r'^Nostr [A-Za-z0-9_-]+$')));
+        expect(attempt.authorization['kind'], 24242);
+        expect(attempt.authorization['created_at'], 1700000000);
+        expect(attempt.authorization['tags'], [
+          ['t', 'upload'],
+          ['x', _sha],
+          ['expiration', '${1700000000 + 3 * 5 * 60}'],
+          ['server', 'a'],
+          ['server', 'b.example'],
+        ]);
+
+        await outbox.dispose();
+      },
+    );
+
+    test('an account-less entry is signed by a fresh throwaway key', () async {
+      final fake = FakeBlossom()..fail(a);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.enqueue(sha256: _sha, serverSet: const UrlSet.explicit([a]));
+      await outbox.sync();
+      await outbox.sync();
+
+      final events = [
+        for (final attempt in fake.calls)
+          Nip01EventModel.fromJson(attempt.authorization),
+      ];
+      expect(events, hasLength(2));
+      for (final event in events) {
+        expect(
+          await Bip340EventVerifier(useIsolate: false).verify(event),
+          isTrue,
+        );
+      }
+      expect(events.first.pubKey, isNot(events.last.pubKey));
+
+      await outbox.dispose();
+    });
+
+    test('a signature under another pubkey fails the attempt', () async {
+      final fake = FakeBlossom()..ackAll([a]);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        signEvent: (event) async =>
+            event.copyWith(pubKey: 'mallory-pubkey', sig: 'fake-sig'),
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a]),
+        pubkey: alice,
+      );
+      final report = await outbox.sync();
+
+      expect(report.failed.single.lastErrors[a], contains('mallory-pubkey'));
+      expect(fake.calls, isEmpty);
+
+      await outbox.dispose();
+    });
+
+    test('a pubkey needs a signEvent', () async {
+      final outbox = OfflineBlossomUpload(
+        httpClient: FakeBlossom().client,
+        cache: cache,
+        store: store,
+      );
+
+      await expectLater(
+        outbox.enqueue(
+          sha256: _sha,
+          serverSet: const UrlSet.explicit([a]),
+          pubkey: alice,
+        ),
+        throwsStateError,
+      );
+      expect(await outbox.listAll(), isEmpty);
+
+      await outbox.dispose();
+    });
+
+    test('a server that does not answer in time keeps the others', () async {
+      final fake = FakeBlossom()
+        ..ackAll([a, b])
+        ..beforeUpload = (server) =>
+            server == b ? Completer<void>().future : Future.value();
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        cache: cache,
+        store: store,
+        perAttemptTimeout: const Duration(milliseconds: 50),
+      );
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a, b]),
+      );
+      final report = await outbox.sync();
+
+      final entry = report.failed.single;
+      expect(entry.ackedServers, [a]);
+      expect(entry.lastErrors[b], contains('no answer'));
 
       await outbox.dispose();
     });

@@ -4,56 +4,30 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:blossom_cache/blossom_cache.dart';
+import 'package:http/http.dart' as http;
 import 'package:ndk/ndk.dart';
+import 'package:ndk/shared/nips/nip01/bip340.dart';
 import 'package:url_set_for_ndk/url_set_for_ndk.dart';
 
 import 'backoff.dart';
+import 'blossom_http.dart' as blossom;
 import 'legacy_pinned_records.dart';
 import 'public_host_filter.dart';
 import 'queued_blob_upload.dart';
 import 'sync_report.dart';
 import 'upload_queue_store.dart';
 
-/// Function that hands a blob off to the network. Matches the call pattern of
-/// `Ndk.blossom.uploadBlob` with `serverUrls` always provided. The shim always
-/// uses [UploadStrategy.allSimultaneous] under the hood and never asks for
-/// server-side media optimisation (which would alter the resulting sha256).
-///
-/// [precomputedSha256] is the hex sha256 of [data]; the shim already knows it
-/// (it is part of the queue key) so it forwards it on every attempt to skip
-/// re-hashing.
-///
-/// [pubkey] is the account the queued entry belongs to, or null for
-/// account-less entries. Implementations must sign the Blossom authorization
-/// with *that* account, not with whichever one is logged in when the retry
-/// fires.
-typedef BlobUploadFn =
-    Future<List<BlobUploadResult>> Function({
-      required Uint8List data,
-      required List<String> serverUrls,
-      required String precomputedSha256,
-      String? contentType,
-      String? pubkey,
-    });
-
-/// Asks servers whether they would accept a blob before it is sent, as
-/// `Ndk.blossom.checkUpload` does (BUD-06). Like [BlobUploadFn], any
-/// authorization must be signed by [pubkey]'s account.
-typedef BlobUploadCheckFn =
-    Future<List<BlobUploadCheck>> Function({
-      required String sha256,
-      required int contentLength,
-      required List<String> serverUrls,
-      String? contentType,
-      String? pubkey,
-    });
+/// Signs [event], the kind 24242 authorization of an account-bound entry, as
+/// the account named by its `pubKey`. Must not sign as anyone else: the shim
+/// fails the attempt when the signature comes back under another pubkey.
+typedef SignEventFn = Future<Nip01Event> Function(Nip01Event event);
 
 /// Whether [pubkey]'s signer is currently available, so an account-bound entry
 /// can be signed by its owner. Returning false defers the entry untouched
 /// rather than signing it with the wrong identity.
 typedef CanSignForFn = bool Function(String pubkey);
 
-/// Offline-first wrapper around NDK's Blossom upload.
+/// Offline-first Blossom upload queue.
 ///
 /// Contract:
 ///  - `upload(sha256: ..., serverSet: ...)` and `enqueue(...)` persist the
@@ -69,10 +43,14 @@ typedef CanSignForFn = bool Function(String pubkey);
 ///    and `clearAllLocalData` are the only ways to remove entries.
 ///  - An entry queued with a `pubkey` is signed by that account on every
 ///    attempt, and is deferred rather than signed by anyone else when that
-///    account cannot sign.
+///    account cannot sign. An account-less entry is signed by a throwaway
+///    key.
+///  - The shim talks to the servers itself: BUD-06 `HEAD /upload`, then
+///    BUD-02 `PUT /upload`, authorized by one kind 24242 event per attempt.
 class OfflineBlossomUpload {
-  final BlobUploadFn _uploadFn;
-  final BlobUploadCheckFn? _checkUploadFn;
+  final http.Client _httpClient;
+  final bool _ownsHttpClient;
+  final SignEventFn? _signEvent;
   final int _checkUploadMinSize;
   final BlossomCache _cache;
   final UploadQueueStore _store;
@@ -96,7 +74,6 @@ class OfflineBlossomUpload {
   late final Future<void> _legacyPinsMigrated = _migrateLegacyPins();
 
   OfflineBlossomUpload._({
-    required BlobUploadFn uploadFn,
     required BlossomCache cache,
     required UploadQueueStore store,
     required Duration tickInterval,
@@ -104,14 +81,16 @@ class OfflineBlossomUpload {
     required Duration maxBackoff,
     required Duration perAttemptTimeout,
     required int checkUploadMinSize,
-    BlobUploadCheckFn? checkUploadFn,
+    http.Client? httpClient,
+    SignEventFn? signEvent,
     Stream<bool>? onlineSignal,
     CanSignForFn? canSignFor,
     UrlListFn? serverListFn,
     Random? random,
     int Function()? now,
-  }) : _uploadFn = uploadFn,
-       _checkUploadFn = checkUploadFn,
+  }) : _httpClient = httpClient ?? http.Client(),
+       _ownsHttpClient = httpClient == null,
+       _signEvent = signEvent,
        _checkUploadMinSize = checkUploadMinSize,
        _canSignFor = canSignFor,
        _serverListFn = serverListFn,
@@ -126,8 +105,15 @@ class OfflineBlossomUpload {
        _random = random ?? Random(),
        _now = now ?? (() => DateTime.now().millisecondsSinceEpoch);
 
-  /// Default constructor: inject the upload function explicitly. Useful for
-  /// tests or for callers who already wrap NDK.
+  /// Default constructor, for callers without an [Ndk] instance and for
+  /// tests.
+  ///
+  /// Requests go through [httpClient], which stays the caller's to close.
+  /// Without one the shim opens its own and closes it on [dispose].
+  ///
+  /// Pass [signEvent] to queue account-bound entries: it signs their
+  /// authorization as their `pubkey`. Without it, [enqueue] with a `pubkey`
+  /// throws [StateError]. Account-less entries never need it.
   ///
   /// Pass [onlineSignal] to make the periodic retry loop connectivity-aware:
   /// while the latest emission is `false`, periodic ticks are no-ops, and the
@@ -135,28 +121,26 @@ class OfflineBlossomUpload {
   /// always runs regardless of this signal. If [onlineSignal] is null the
   /// shim assumes it is always online.
   ///
-  /// Pass [canSignFor] when queueing account-bound entries: it gates whether
-  /// an entry whose `pubkey` is set may be attempted right now. Without it the
-  /// shim attempts every due entry and leaves the identity question entirely
-  /// to [uploadFn].
+  /// Pass [canSignFor] alongside [signEvent]: it gates whether an entry whose
+  /// `pubkey` is set may be attempted right now. Without it the shim attempts
+  /// every due entry.
   ///
   /// Pass [serverListFn] to queue entries whose `serverSet` needs a lookup,
   /// such as [UrlSet.blossom]. The worker calls it, never [enqueue].
   ///
-  /// Pass [checkUploadFn] to ask the servers about blobs of at least
-  /// [checkUploadMinSize] bytes before sending them (BUD-06). A server that
-  /// refuses one for good then never receives its bytes. The check is only a
-  /// hint: when it fails, or a server does not support it, the upload goes
-  /// ahead.
+  /// Blobs of at least [checkUploadMinSize] bytes are first checked with
+  /// BUD-06 (`HEAD /upload`), so a server that refuses one for good never
+  /// receives its bytes. The check is only a hint: when it fails, or a server
+  /// does not support it, the upload goes ahead.
   factory OfflineBlossomUpload({
-    required BlobUploadFn uploadFn,
     required BlossomCache cache,
     required UploadQueueStore store,
+    http.Client? httpClient,
+    SignEventFn? signEvent,
     Duration tickInterval = const Duration(seconds: 30),
     Duration initialBackoff = const Duration(seconds: 5),
     Duration maxBackoff = const Duration(minutes: 30),
     Duration perAttemptTimeout = const Duration(minutes: 5),
-    BlobUploadCheckFn? checkUploadFn,
     int checkUploadMinSize = 1024 * 1024,
     Stream<bool>? onlineSignal,
     CanSignForFn? canSignFor,
@@ -165,14 +149,14 @@ class OfflineBlossomUpload {
     int Function()? now,
   }) {
     return OfflineBlossomUpload._(
-      uploadFn: uploadFn,
+      httpClient: httpClient,
+      signEvent: signEvent,
       cache: cache,
       store: store,
       tickInterval: tickInterval,
       initialBackoff: initialBackoff,
       maxBackoff: maxBackoff,
       perAttemptTimeout: perAttemptTimeout,
-      checkUploadFn: checkUploadFn,
       checkUploadMinSize: checkUploadMinSize,
       onlineSignal: onlineSignal,
       canSignFor: canSignFor,
@@ -191,22 +175,15 @@ class OfflineBlossomUpload {
   /// `.local` names are filtered out so a connected dev relay on localhost
   /// will not mask a real outage.
   ///
-  /// Entries queued with a `pubkey` are signed by *that* account on every
-  /// attempt, resolved from `ndk.accounts` and passed as
-  /// `AuthPolicy.require`, which takes priority over the logged-in account.
-  /// NDK keeps a signer per added account, so a retry fired while another
-  /// account is active still uploads under the queueing identity. If the
-  /// account can no longer sign (logged out, or read-only), the entry is
-  /// deferred rather than failed: NDK would otherwise throw
-  /// `BlossomAuthUnavailableException` and burn an attempt. Entries queued
-  /// without a `pubkey` leave the identity to NDK at attempt time: the
-  /// logged-in account on the servers an `AuthHandler` agrees to, a throwaway
-  /// key when there is no handler or no account.
+  /// Entries queued with a `pubkey` are signed by *that* account's signer in
+  /// `ndk.accounts`, whichever account is logged in. NDK keeps a signer per
+  /// added account, so a retry fired while another account is active still
+  /// uploads under the queueing identity. If the account can no longer sign
+  /// (logged out, or read-only), the entry is deferred rather than failed.
+  /// Entries queued without a `pubkey` are signed by a throwaway key.
   ///
-  /// Blobs of at least [checkUploadMinSize] bytes are first checked with
-  /// `ndk.blossom.checkUpload` (BUD-06). The check signs as the entry's
-  /// account only if a server asks for it, and account-less entries check
-  /// anonymously, so it rarely costs a signature.
+  /// The uploads themselves go through [httpClient], as with the default
+  /// constructor, not through `ndk.blossom`.
   ///
   /// A `serverSet` that needs a lookup reads kind 10063 through [ndk], cache
   /// first, on the owner's NIP-65 write relays and
@@ -216,6 +193,7 @@ class OfflineBlossomUpload {
     Ndk ndk, {
     required BlossomCache cache,
     required UploadQueueStore store,
+    http.Client? httpClient,
     Duration tickInterval = const Duration(seconds: 30),
     Duration initialBackoff = const Duration(seconds: 5),
     Duration maxBackoff = const Duration(minutes: 30),
@@ -231,41 +209,11 @@ class OfflineBlossomUpload {
         )
         .distinct();
     return OfflineBlossomUpload(
-      uploadFn:
-          ({
-            required Uint8List data,
-            required List<String> serverUrls,
-            required String precomputedSha256,
-            String? contentType,
-            String? pubkey,
-          }) => ndk.blossom.uploadBlob(
-            data: data,
-            serverUrls: serverUrls,
-            contentType: contentType,
-            strategy: UploadStrategy.allSimultaneous,
-            precomputedSha256: precomputedSha256,
-            auth: switch (ndk.accounts.accounts[pubkey]) {
-              final account? => AuthPolicy.require(account),
-              null => null,
-            },
-          ),
-      checkUploadFn:
-          ({
-            required String sha256,
-            required int contentLength,
-            required List<String> serverUrls,
-            String? contentType,
-            String? pubkey,
-          }) => ndk.blossom.checkUpload(
-            sha256: sha256,
-            contentLength: contentLength,
-            serverUrls: serverUrls,
-            contentType: contentType,
-            auth: switch (ndk.accounts.accounts[pubkey]) {
-              final account? => AuthPolicy.allow(account),
-              null => const AuthPolicy.never(),
-            },
-          ),
+      httpClient: httpClient,
+      signEvent: (event) => switch (ndk.accounts.accounts[event.pubKey]) {
+        final account? => account.signer.sign(event),
+        null => throw StateError('no account ${event.pubKey} in ndk'),
+      },
       checkUploadMinSize: checkUploadMinSize,
       canSignFor: (pubkey) =>
           ndk.accounts.accounts[pubkey]?.signer.canSign() ?? false,
@@ -333,8 +281,8 @@ class OfflineBlossomUpload {
   /// signed by that account rather than by whoever is logged in when the retry
   /// fires, and the entry can be purged with [clearLocalAccountData]. Entries
   /// are keyed by (pubkey, sha256), so the same blob queued by two accounts
-  /// yields two independent records. Leave it null to keep the pre-0.5.0
-  /// behaviour, where the signer is resolved at attempt time.
+  /// yields two independent records. Without a `signEvent`, a [pubkey] throws
+  /// [StateError]. Leave it null to sign every attempt with a throwaway key.
   ///
   /// If a record with the same [sha256] and [pubkey] already exists, the
   /// servers [serverSet] lists are merged into it, a set to look up joins its
@@ -358,6 +306,9 @@ class OfflineBlossomUpload {
     final pendingSet = serverSet.needsLookup ? serverSet : null;
     if (pendingSet != null && _serverListFn == null) {
       throw StateError('this serverSet needs a serverListFn to resolve');
+    }
+    if (pubkey != null && _signEvent == null) {
+      throw StateError('a pubkey needs a signEvent to sign as it');
     }
     final normalizedServers = pendingSet != null
         ? const <String>[]
@@ -621,7 +572,8 @@ class OfflineBlossomUpload {
 
   /// Stops the retry timer, cancels the connectivity subscription, and waits
   /// for any in-flight attempt to finish so the caller can safely close the
-  /// underlying queue store and Blossom cache.
+  /// underlying queue store and Blossom cache. Closes the HTTP client if the
+  /// shim opened it.
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -633,6 +585,7 @@ class OfflineBlossomUpload {
     if (_inFlight.isNotEmpty) {
       await Future.wait(_inFlight.values);
     }
+    if (_ownsHttpClient) _httpClient.close();
   }
 
   void _handleOnlineChange(bool online) {
@@ -675,17 +628,14 @@ class OfflineBlossomUpload {
       if (stored == null) return;
       if (stored.deliveredAt != null && stored.forcedServers == null) return;
 
-      // Signing as the wrong account is worse than not uploading at all: NDK
-      // would silently fall back to a throwaway keypair. Leave the record
-      // untouched so it is retried once the account can sign again.
+      // Signing as the wrong account is worse than not uploading at all. Leave
+      // the record untouched so it is retried once the account can sign again.
       if (!_canSign(stored)) return;
 
       final record = stored.pendingServerSet == null
           ? stored
           : await _resolvePendingServerSet(stored);
       if (record == null) return;
-      final sha256 = record.sha256;
-      final pubkey = record.pubkey;
 
       final targets = record.forcedServers ?? record.remainingServers;
       if (targets.isEmpty) {
@@ -700,30 +650,36 @@ class OfflineBlossomUpload {
       }
 
       final attemptStart = _now();
-      final refusals = await _refusalsBeforeUpload(record, targets);
-      final toSend = [
-        for (final target in targets)
-          if (!refusals.containsKey(target)) target,
-      ];
-
-      var results = const <BlobUploadResult>[];
-      String? syncError;
-      if (toSend.isNotEmpty) {
-        final bytes = await _cache.get(sha256);
-        if (bytes == null) {
-          syncError = 'blob bytes missing from cache';
-        } else {
-          try {
-            results = await _uploadFn(
-              data: bytes,
-              serverUrls: toSend,
-              precomputedSha256: sha256,
-              contentType: record.contentType,
-              pubkey: pubkey,
-            ).timeout(_perAttemptTimeout, onTimeout: () => const []);
-          } catch (e) {
-            syncError = e.toString();
-          }
+      var answers = const <String, blossom.BlossomAnswer>{};
+      String? attemptError;
+      final bytes = await _cache.get(record.sha256);
+      if (bytes == null) {
+        attemptError = 'blob bytes missing from cache';
+      } else {
+        try {
+          final authorization = await _authorize(record, targets);
+          final refusals = bytes.length < _checkUploadMinSize
+              ? const <String, blossom.BlossomAnswer>{}
+              : await _refusalsBeforeUpload(
+                  record,
+                  targets,
+                  bytes.length,
+                  authorization,
+                );
+          answers = {
+            ...refusals,
+            ...await _uploadTo(
+              [
+                for (final target in targets)
+                  if (!refusals.containsKey(target)) target,
+              ],
+              record,
+              bytes,
+              authorization,
+            ),
+          };
+        } catch (e) {
+          attemptError = e.toString();
         }
       }
 
@@ -732,28 +688,19 @@ class OfflineBlossomUpload {
         final newErrors = Map<String, String>.from(current.lastErrors);
         final newRejected = Map<String, String>.from(current.rejectedServers);
 
-        final byUrl = <String, BlobUploadResult>{};
-        for (final r in results) {
-          byUrl[_normalizeServer(r.serverUrl)] = r;
-        }
-
         for (final target in targets) {
-          final r = byUrl[target];
+          final answer = answers[target];
           final alreadyAcked = current.ackedServers.contains(target);
-          final refusal =
-              refusals[target] ??
-              (r == null ? null : _permanentRefusal(r.statusCode, r.reason));
-          if (r != null && r.success) {
+          final refusal = answer == null ? null : _permanentRefusal(answer);
+          if (answer != null && answer.isSuccess) {
             newAcked.add(target);
             newErrors.remove(target);
           } else if (!alreadyAcked && refusal != null) {
             newRejected[target] = refusal;
             newErrors.remove(target);
           } else if (!alreadyAcked) {
-            final msg = r == null
-                ? (syncError ?? 'no response (timeout or server unreachable)')
-                : (r.error ?? 'upload failed');
-            newErrors[target] = msg;
+            newErrors[target] =
+                answer?.toString() ?? attemptError ?? 'no answer';
           }
         }
         for (final ok in newAcked) {
@@ -850,45 +797,101 @@ class OfflineBlossomUpload {
     return updated;
   }
 
-  /// Asks [targets] about [record]'s blob before it is sent (BUD-06), and
-  /// returns the reason of each one refusing it for good. Any failure of the
-  /// check lets the upload go ahead.
-  Future<Map<String, String>> _refusalsBeforeUpload(
+  /// Signs the one kind 24242 event every request of this attempt carries, as
+  /// [record]'s account or as a throwaway key, and returns its header.
+  Future<String> _authorize(
     QueuedBlobUpload record,
     List<String> targets,
   ) async {
-    final checkUploadFn = _checkUploadFn;
-    if (checkUploadFn == null) return const {};
-    final descriptor = await _cache.head(record.sha256);
-    if (descriptor == null || descriptor.size < _checkUploadMinSize) {
-      return const {};
+    final throwaway = record.pubkey == null
+        ? Bip340.generatePrivateKey()
+        : null;
+    final event = blossom.uploadAuthorization(
+      pubkey: record.pubkey ?? throwaway!.publicKey,
+      sha256: record.sha256,
+      servers: targets,
+      createdAt: _now() ~/ 1000,
+      // Outlives the signature, the check and the upload, each bounded by
+      // the timeout.
+      validity: _perAttemptTimeout * 3,
+    );
+    final signed = throwaway == null
+        ? await _signEvent!(event).timeout(_perAttemptTimeout)
+        : await Bip340EventSigner(
+            privateKey: throwaway.privateKey,
+            publicKey: throwaway.publicKey,
+          ).sign(event);
+    if (signed.pubKey != event.pubKey) {
+      throw StateError('signed as ${signed.pubKey} instead of ${event.pubKey}');
     }
-    try {
-      final checks = await checkUploadFn(
-        sha256: record.sha256,
-        contentLength: descriptor.size,
-        serverUrls: targets,
-        contentType: record.contentType,
-        pubkey: record.pubkey,
-      ).timeout(_perAttemptTimeout);
-      return {
-        for (final check in checks)
-          _normalizeServer(check.serverUrl): ?_permanentRefusal(
-            check.statusCode,
-            check.reason,
-          ),
-      };
-    } catch (_) {
-      return const {};
-    }
+    return blossom.authorizationHeader(signed);
   }
+
+  /// Asks [targets] about [record]'s blob before it is sent (BUD-06), and
+  /// returns the answer of each one refusing it for good. Any other answer,
+  /// failure included, lets the upload go ahead.
+  Future<Map<String, blossom.BlossomAnswer>> _refusalsBeforeUpload(
+    QueuedBlobUpload record,
+    List<String> targets,
+    int size,
+    String authorization,
+  ) async {
+    final answers = await Future.wait([
+      for (final target in targets)
+        _bounded(
+          blossom.checkUpload(
+            _httpClient,
+            target,
+            sha256: record.sha256,
+            size: size,
+            contentType: record.contentType,
+            authorization: authorization,
+          ),
+        ),
+    ]);
+    return {
+      for (final (i, answer) in answers.indexed)
+        if (_permanentRefusal(answer) != null) targets[i]: answer,
+    };
+  }
+
+  Future<Map<String, blossom.BlossomAnswer>> _uploadTo(
+    List<String> servers,
+    QueuedBlobUpload record,
+    Uint8List bytes,
+    String authorization,
+  ) async {
+    final answers = await Future.wait([
+      for (final server in servers)
+        _bounded(
+          blossom.upload(
+            _httpClient,
+            server,
+            bytes: bytes,
+            sha256: record.sha256,
+            contentType: record.contentType,
+            authorization: authorization,
+          ),
+        ),
+    ]);
+    return Map.fromIterables(servers, answers);
+  }
+
+  Future<blossom.BlossomAnswer> _bounded(
+    Future<blossom.BlossomAnswer> request,
+  ) => request.timeout(
+    _perAttemptTimeout,
+    onTimeout: () => blossom.BlossomAnswer(
+      error: 'no answer within ${_perAttemptTimeout.inSeconds}s',
+    ),
+  );
 
   /// Too large, or of a type the server does not take: the same blob gets the
   /// same answer on every attempt. Any other status may change.
-  static String? _permanentRefusal(int? statusCode, String? reason) {
-    if (statusCode != 413 && statusCode != 415) return null;
-    return reason == null ? 'HTTP $statusCode' : 'HTTP $statusCode: $reason';
-  }
+  static String? _permanentRefusal(blossom.BlossomAnswer answer) =>
+      answer.statusCode == 413 || answer.statusCode == 415
+      ? answer.toString()
+      : null;
 
   Future<UrlResolution> _resolve(UrlSet set) async {
     final serverListFn = _serverListFn;
@@ -910,7 +913,8 @@ class OfflineBlossomUpload {
 
   bool _canSign(QueuedBlobUpload record) {
     final pubkey = record.pubkey;
-    return pubkey == null || (_canSignFor?.call(pubkey) ?? true);
+    return pubkey == null ||
+        (_signEvent != null && (_canSignFor?.call(pubkey) ?? true));
   }
 
   /// One holder per account, so each record owns exactly one pin on its blob
