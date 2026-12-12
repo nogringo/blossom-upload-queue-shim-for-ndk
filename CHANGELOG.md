@@ -1,3 +1,15 @@
+## Unreleased
+
+- `upload()` and `enqueue()` take `pinFor`, pubkeys the servers pin the blob
+  for instead of the signer (Blob pinning BUD): one `p` tag each in the
+  authorization. Such an entry is always signed by a throwaway key, so it
+  needs no `signEvent` and is never deferred for an account that cannot sign.
+- `pinFor` is part of the record key (`pubkey|sha256|p:<pubkeys>`), so one
+  blob can be queued once per recipient. `get()`, `watch()`, `reupload()` and
+  `remove()` take it too. Records stored before keep their key.
+- Server sets accept `UrlSet.blossomInbox` (kind 11708), and `withNdk` looks
+  it up. Requires `url_set_for_ndk` with that leaf.
+
 ## 0.12.0
 
 - **Breaking:** the shim uploads to Blossom servers itself, over

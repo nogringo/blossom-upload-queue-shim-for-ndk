@@ -43,8 +43,8 @@ typedef CanSignForFn = bool Function(String pubkey);
 ///    and `clearAllLocalData` are the only ways to remove entries.
 ///  - An entry queued with a `pubkey` is signed by that account on every
 ///    attempt, and is deferred rather than signed by anyone else when that
-///    account cannot sign. An account-less entry is signed by a throwaway
-///    key.
+///    account cannot sign. An account-less entry, and one queued with
+///    `pinFor`, is signed by a throwaway key.
 ///  - The shim talks to the servers itself: BUD-06 `HEAD /upload`, then
 ///    BUD-02 `PUT /upload`, authorized by one kind 24242 event per attempt.
 ///  - Neither the signature nor the upload has a timeout: a remote signer may
@@ -118,7 +118,7 @@ class OfflineBlossomUpload {
   ///
   /// Pass [signEvent] to queue account-bound entries: it signs their
   /// authorization as their `pubkey`. Without it, [enqueue] with a `pubkey`
-  /// throws [StateError]. Account-less entries never need it.
+  /// and no `pinFor` throws [StateError]. Account-less entries never need it.
   ///
   /// Pass [onlineSignal] to make the periodic retry loop connectivity-aware:
   /// while the latest emission is `false`, periodic ticks are no-ops, and the
@@ -131,7 +131,8 @@ class OfflineBlossomUpload {
   /// every due entry.
   ///
   /// Pass [serverListFn] to queue entries whose `serverSet` needs a lookup,
-  /// such as [UrlSet.blossom]. The worker calls it, never [enqueue].
+  /// such as [UrlSet.blossom] or [UrlSet.blossomInbox]. The worker calls it,
+  /// never [enqueue].
   ///
   /// Blobs of at least [checkUploadMinSize] bytes are first checked with
   /// BUD-06 (`HEAD /upload`), so a server that refuses one for good never
@@ -186,13 +187,14 @@ class OfflineBlossomUpload {
   /// added account, so a retry fired while another account is active still
   /// uploads under the queueing identity. If the account can no longer sign
   /// (logged out, or read-only), the entry is deferred rather than failed.
-  /// Entries queued without a `pubkey` are signed by a throwaway key.
+  /// Entries queued without a `pubkey`, or with `pinFor`, are signed by a
+  /// throwaway key.
   ///
   /// The uploads themselves go through [httpClient], as with the default
   /// constructor, not through `ndk.blossom`.
   ///
-  /// A `serverSet` that needs a lookup reads kind 10063 through [ndk], cache
-  /// first, on the owner's NIP-65 write relays and
+  /// A `serverSet` that needs a lookup reads kind 10063 or 11708 through
+  /// [ndk], cache first, on the owner's NIP-65 write relays and
   /// [serverListDiscoveryRelays]. [serverListQueryTimeout] bounds each query
   /// and defaults to NDK's query timeout.
   factory OfflineBlossomUpload.withNdk(
@@ -246,12 +248,14 @@ class OfflineBlossomUpload {
     required UrlSet serverSet,
     String? contentType,
     String? pubkey,
+    Iterable<String> pinFor = const [],
   }) async {
     final record = await enqueue(
       sha256: sha256,
       serverSet: serverSet,
       contentType: contentType,
       pubkey: pubkey,
+      pinFor: pinFor,
     );
     unawaited(_attempt(record.key));
     return record;
@@ -290,7 +294,16 @@ class OfflineBlossomUpload {
   /// yields two independent records. Without a `signEvent`, a [pubkey] throws
   /// [StateError]. Leave it null to sign every attempt with a throwaway key.
   ///
-  /// If a record with the same [sha256] and [pubkey] already exists, the
+  /// Pass [pinFor] to have the servers pin the blob for those pubkeys instead
+  /// of the signer (Blob pinning BUD), such as the recipient of a blob sent to
+  /// its inbox servers: the authorization carries one `p` tag each. The signer
+  /// gets no pin, so every attempt is signed by a throwaway key and the
+  /// servers never learn who sent the blob, even for an entry bound to a
+  /// [pubkey], which then needs no `signEvent`. [pinFor] is part of the record
+  /// key: queue a blob once per recipient to pin it for each on its own
+  /// servers, since a server may refuse a `p` tag naming someone else.
+  ///
+  /// If a record with the same [sha256], [pubkey] and [pinFor] already exists, the
   /// servers [serverSet] lists are merged into it, a set to look up joins its
   /// pending one, and it becomes due at once. A server that refused the blob
   /// for good stays refused: [reupload] tries it again.
@@ -299,9 +312,14 @@ class OfflineBlossomUpload {
     required UrlSet serverSet,
     String? contentType,
     String? pubkey,
+    Iterable<String> pinFor = const [],
   }) async {
     _ensureNotDisposed();
-    final relayKinds = serverSet.kinds.difference({UrlListKind.blossom});
+    final pins = QueuedBlobUpload.normalizePinFor(pinFor);
+    final relayKinds = serverSet.kinds.difference({
+      UrlListKind.blossom,
+      UrlListKind.blossomInbox,
+    });
     if (relayKinds.isNotEmpty) {
       throw ArgumentError.value(
         serverSet,
@@ -313,7 +331,7 @@ class OfflineBlossomUpload {
     if (pendingSet != null && _serverListFn == null) {
       throw StateError('this serverSet needs a serverListFn to resolve');
     }
-    if (pubkey != null && _signEvent == null) {
+    if (pubkey != null && pins.isEmpty && _signEvent == null) {
       throw StateError('a pubkey needs a signEvent to sign as it');
     }
     final normalizedServers = pendingSet != null
@@ -335,7 +353,12 @@ class OfflineBlossomUpload {
     }
     final effectiveContentType = contentType ?? descriptor.type;
 
-    final key = QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey);
+    final key = QueuedBlobUpload.keyFor(
+      sha256: sha256,
+      pubkey: pubkey,
+      pinFor: pins,
+    );
+    final holder = _holderFor(pubkey, pins);
     final existing = await _store.get(key);
     final QueuedBlobUpload record;
     if (existing != null) {
@@ -354,7 +377,7 @@ class OfflineBlossomUpload {
                 existing.ackedServers.contains(s) ||
                 existing.rejectedServers.containsKey(s),
           );
-      if (!settled) await _cache.pin(sha256, by: _holderFor(pubkey));
+      if (!settled) await _cache.pin(sha256, by: holder);
       record = existing.copyWith(
         servers: mergedServers,
         contentType: existing.contentType ?? effectiveContentType,
@@ -365,10 +388,11 @@ class OfflineBlossomUpload {
         clearResolutionError: pendingSet != null,
       );
     } else {
-      await _cache.pin(sha256, by: _holderFor(pubkey));
+      await _cache.pin(sha256, by: holder);
       record = QueuedBlobUpload(
         sha256: sha256,
         pubkey: pubkey,
+        pinFor: pins,
         contentType: effectiveContentType,
         servers: normalizedServers,
         ackedServers: const [],
@@ -406,11 +430,16 @@ class OfflineBlossomUpload {
     String sha256, {
     String? server,
     String? pubkey,
+    Iterable<String> pinFor = const [],
   }) async {
     _ensureNotDisposed();
     await _legacyPinsMigrated;
     final now = _now();
-    final key = QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey);
+    final key = QueuedBlobUpload.keyFor(
+      sha256: sha256,
+      pubkey: pubkey,
+      pinFor: pinFor,
+    );
     final updated = await _store.update(key, (current) {
       if (server == null) {
         return current.copyWith(
@@ -438,7 +467,7 @@ class OfflineBlossomUpload {
     });
     if (updated == null) return null;
     if (updated.deliveredAt == null) {
-      await _cache.pin(sha256, by: _holderFor(pubkey));
+      await _cache.pin(sha256, by: _holderOf(updated));
     }
     unawaited(_attempt(key));
     return updated;
@@ -506,15 +535,25 @@ class OfflineBlossomUpload {
     );
   }
 
-  /// Returns the currently persisted record for [sha256] under [pubkey], or
-  /// `null` if none exists.
-  Future<QueuedBlobUpload?> get(String sha256, {String? pubkey}) =>
-      _store.get(QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey));
+  /// Returns the currently persisted record for [sha256] under [pubkey] and
+  /// [pinFor], or `null` if none exists.
+  Future<QueuedBlobUpload?> get(
+    String sha256, {
+    String? pubkey,
+    Iterable<String> pinFor = const [],
+  }) => _store.get(
+    QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey, pinFor: pinFor),
+  );
 
-  /// Live snapshot of the record for [sha256] under [pubkey]. Emits `null`
-  /// if/while the record is absent.
-  Stream<QueuedBlobUpload?> watch(String sha256, {String? pubkey}) =>
-      _store.watch(QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey));
+  /// Live snapshot of the record for [sha256] under [pubkey] and [pinFor].
+  /// Emits `null` if/while the record is absent.
+  Stream<QueuedBlobUpload?> watch(
+    String sha256, {
+    String? pubkey,
+    Iterable<String> pinFor = const [],
+  }) => _store.watch(
+    QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey, pinFor: pinFor),
+  );
 
   /// Live snapshot of every record still pending, across all accounts unless
   /// [pubkey] narrows it to one.
@@ -524,17 +563,26 @@ class OfflineBlossomUpload {
   /// One-shot read of every record in the store, delivered or not.
   Future<List<QueuedBlobUpload>> listAll() => _store.findAll();
 
-  /// Deletes the record for [sha256] under [pubkey], delivered or not, and
-  /// releases the pin the shim held for it. The blob bytes stay in the cache.
-  /// Does nothing if no such record exists. An attempt already in flight is
-  /// aborted, and does not bring the record back.
-  Future<void> remove(String sha256, {String? pubkey}) async {
+  /// Deletes the record for [sha256] under [pubkey] and [pinFor], delivered
+  /// or not, and releases the pin the shim held for it. The blob bytes stay in
+  /// the cache. Does nothing if no such record exists. An attempt already in
+  /// flight is aborted, and does not bring the record back.
+  Future<void> remove(
+    String sha256, {
+    String? pubkey,
+    Iterable<String> pinFor = const [],
+  }) async {
     _ensureNotDisposed();
     await _legacyPinsMigrated;
-    final key = QueuedBlobUpload.keyFor(sha256: sha256, pubkey: pubkey);
+    final pins = QueuedBlobUpload.normalizePinFor(pinFor);
+    final key = QueuedBlobUpload.keyFor(
+      sha256: sha256,
+      pubkey: pubkey,
+      pinFor: pins,
+    );
     await _store.deleteKeys([key]);
     _cancel([key]);
-    await _cache.unpin(sha256, by: _holderFor(pubkey));
+    await _cache.unpin(sha256, by: _holderFor(pubkey, pins));
   }
 
   /// Deletes every queue record bound to [pubkey], delivered or not.
@@ -551,6 +599,9 @@ class OfflineBlossomUpload {
     await _store.deleteKeys(keys);
     _cancel(keys);
     await _cache.unpinAll(_holderFor(pubkey));
+    for (final record in doomed.where((r) => r.pinFor.isNotEmpty)) {
+      await _cache.unpin(record.sha256, by: _holderOf(record));
+    }
   }
 
   /// Deletes every queue record, for all accounts. Blob bytes stay in the
@@ -563,6 +614,9 @@ class OfflineBlossomUpload {
     _cancel([..._cancellations.keys]);
     for (final pubkey in all.map((r) => r.pubkey).toSet()) {
       await _cache.unpinAll(_holderFor(pubkey));
+    }
+    for (final record in all.where((r) => r.pinFor.isNotEmpty)) {
+      await _cache.unpin(record.sha256, by: _holderOf(record));
     }
   }
 
@@ -826,15 +880,16 @@ class OfflineBlossomUpload {
     List<String> targets,
     Future<void> cancelled,
   ) async {
-    final throwaway = record.pubkey == null
+    final throwaway = _signsWithThrowaway(record)
         ? Bip340.generatePrivateKey()
         : null;
     final event = blossom.uploadAuthorization(
-      pubkey: record.pubkey ?? throwaway!.publicKey,
+      pubkey: throwaway?.publicKey ?? record.pubkey!,
       sha256: record.sha256,
       servers: targets,
       createdAt: _now() ~/ 1000,
       validity: _authorizationValidity,
+      pinFor: record.pinFor,
     );
     final signed = throwaway == null
         ? await Future.any<Nip01Event?>([
@@ -994,21 +1049,28 @@ class OfflineBlossomUpload {
     List<String> _,
   ) => throw StateError('an explicit server set needs no lookup');
 
-  bool _canSign(QueuedBlobUpload record) {
-    final pubkey = record.pubkey;
-    return pubkey == null ||
-        (_signEvent != null && (_canSignFor?.call(pubkey) ?? true));
+  bool _canSign(QueuedBlobUpload record) =>
+      _signsWithThrowaway(record) ||
+      (_signEvent != null && (_canSignFor?.call(record.pubkey!) ?? true));
+
+  static bool _signsWithThrowaway(QueuedBlobUpload record) =>
+      record.pubkey == null || record.pinFor.isNotEmpty;
+
+  /// One holder per account and pins, so each record owns exactly one pin on
+  /// its blob and an account's pins without [pinFor] can be dropped in one
+  /// `unpinAll`.
+  String _holderFor(String? pubkey, [List<String> pinFor = const []]) {
+    final account = pubkey == null ? _pinHolder : '$_pinHolder:$pubkey';
+    return pinFor.isEmpty ? account : '$account|p:${pinFor.join(',')}';
   }
 
-  /// One holder per account, so each record owns exactly one pin on its blob
-  /// and an account's pins can be dropped in one `unpinAll`.
-  String _holderFor(String? pubkey) =>
-      pubkey == null ? _pinHolder : '$_pinHolder:$pubkey';
+  String _holderOf(QueuedBlobUpload record) =>
+      _holderFor(record.pubkey, record.pinFor);
 
   Future<void> _releasePinIfDelivered(String key) async {
     final record = await _store.get(key);
     if (record == null || record.deliveredAt == null) return;
-    await _cache.unpin(record.sha256, by: _holderFor(record.pubkey));
+    await _cache.unpin(record.sha256, by: _holderOf(record));
   }
 
   /// Up to 0.8.0 the shim pinned under [BlossomCache.defaultHolder], shared
@@ -1020,7 +1082,7 @@ class OfflineBlossomUpload {
       _ => const <QueuedBlobUpload>[],
     };
     for (final record in legacy.where((r) => r.deliveredAt == null)) {
-      await _cache.pin(record.sha256, by: _holderFor(record.pubkey));
+      await _cache.pin(record.sha256, by: _holderOf(record));
     }
     for (final sha256 in legacy.map((r) => r.sha256).toSet()) {
       await _cache.unpin(sha256);

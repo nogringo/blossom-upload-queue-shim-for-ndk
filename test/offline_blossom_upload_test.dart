@@ -2053,6 +2053,193 @@ void main() {
     });
   });
 
+  group('pinning for others', () {
+    const a = 'https://a';
+    const b = 'https://b';
+    const alice = 'alice-pubkey';
+    const bob = 'bob-pubkey';
+    const carol = 'carol-pubkey';
+
+    test('pinFor puts one p tag each in a throwaway-signed token', () async {
+      final fake = FakeBlossom()..ackAll([a]);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        signEvent: fake.sign,
+        cache: cache,
+        store: store,
+      );
+
+      final record = await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a]),
+        pubkey: alice,
+        pinFor: [carol, bob, carol],
+      );
+      expect(record.pinFor, [bob, carol]);
+      final report = await outbox.sync();
+      expect(report.delivered.single.key, '$alice|$_sha|p:$bob,$carol');
+
+      final attempt = fake.calls.single;
+      expect(attempt.pubkey, isNull, reason: 'the account must not sign');
+      final event = Nip01EventModel.fromJson(attempt.authorization);
+      expect(event.pubKey, isNot(alice));
+      expect(
+        await Bip340EventVerifier(useIsolate: false).verify(event),
+        isTrue,
+      );
+      expect(
+        [
+          for (final tag in event.tags)
+            if (tag[0] == 'p') tag[1],
+        ],
+        [bob, carol],
+      );
+
+      await outbox.dispose();
+    });
+
+    test('pinFor needs no signer, even bound to an account', () async {
+      final fake = FakeBlossom()..ackAll([a]);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        canSignFor: (_) => false,
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a]),
+        pubkey: alice,
+        pinFor: [bob],
+      );
+      final report = await outbox.sync();
+      expect(report.skipped, isEmpty);
+      expect(report.delivered, hasLength(1));
+
+      await outbox.dispose();
+    });
+
+    test('one blob queued for two recipients yields two records', () async {
+      final fake = FakeBlossom()..ackAll([a, b]);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        signEvent: fake.sign,
+        cache: cache,
+        store: store,
+      );
+
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([a]),
+        pubkey: alice,
+        pinFor: [bob],
+      );
+      await outbox.enqueue(
+        sha256: _sha,
+        serverSet: const UrlSet.explicit([b]),
+        pubkey: alice,
+        pinFor: [carol],
+      );
+      expect(await outbox.get(_sha, pubkey: alice), isNull);
+      expect((await outbox.get(_sha, pubkey: alice, pinFor: [bob]))!.servers, [
+        a,
+      ]);
+      expect(
+        (await outbox.get(_sha, pubkey: alice, pinFor: [carol]))!.servers,
+        [b],
+      );
+      expect(
+        (await cache.head(_sha))!.pinnedBy,
+        unorderedEquals([
+          '$_shimHolder:$alice|p:$bob',
+          '$_shimHolder:$alice|p:$carol',
+        ]),
+      );
+
+      await outbox.sync();
+      final pins = {
+        for (final attempt in fake.calls)
+          attempt.servers.single: [
+            for (final tag in attempt.authorization['tags'] as List)
+              if (tag[0] == 'p') tag[1],
+          ],
+      };
+      expect(pins, {
+        a: [bob],
+        b: [carol],
+      });
+      expect((await cache.head(_sha))!.pinned, isFalse);
+
+      await outbox.dispose();
+    });
+
+    test(
+      'clearing an account releases the pins of its pinFor records',
+      () async {
+        final fake = FakeBlossom();
+        final outbox = OfflineBlossomUpload(
+          httpClient: fake.client,
+          signEvent: fake.sign,
+          cache: cache,
+          store: store,
+        );
+
+        await outbox.enqueue(
+          sha256: _sha,
+          serverSet: const UrlSet.explicit([a]),
+          pubkey: alice,
+          pinFor: [bob],
+        );
+        await outbox.clearLocalAccountData(pubkey: alice);
+        expect(await outbox.listAll(), isEmpty);
+        expect((await cache.head(_sha))!.pinned, isFalse);
+
+        await outbox.dispose();
+      },
+    );
+
+    test('resolves Blossom inbox servers, then Blossom servers', () async {
+      final lists = FakeServerLists()
+        ..set(bob, UrlListKind.outbox, const UrlListLookup.notFound())
+        ..set(bob, UrlListKind.blossomInbox, const UrlListLookup.notFound())
+        ..set(bob, UrlListKind.blossom, const UrlListLookup.found([b]))
+        ..set(carol, UrlListKind.outbox, const UrlListLookup.notFound())
+        ..set(carol, UrlListKind.blossomInbox, const UrlListLookup.found([a]));
+      final fake = FakeBlossom()..ackAll([a, b]);
+      final outbox = OfflineBlossomUpload(
+        httpClient: fake.client,
+        signEvent: fake.sign,
+        serverListFn: lists.fn,
+        cache: cache,
+        store: store,
+      );
+
+      for (final recipient in [bob, carol]) {
+        await outbox.enqueue(
+          sha256: _sha,
+          serverSet: UrlSet.fallback([
+            UrlSet.blossomInbox(recipient),
+            UrlSet.blossom(recipient),
+          ]),
+          pubkey: alice,
+          pinFor: [recipient],
+        );
+      }
+      final report = await outbox.sync();
+      expect(
+        {for (final r in report.delivered) r.pinFor.single: r.servers},
+        {
+          bob: [b],
+          carol: [a],
+        },
+      );
+      expect(lists.calls, isNot(contains('blossom|$carol')));
+
+      await outbox.dispose();
+    });
+  });
+
   group('blossom requests', () {
     const a = 'https://a';
     const b = 'https://b.example:8443';

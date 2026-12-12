@@ -34,13 +34,16 @@ class BlossomAnswer {
 }
 
 /// The unsigned kind 24242 event authorizing an upload of [sha256] to
-/// [servers] (BUD-11), scoped to their domains.
+/// [servers] (BUD-11), scoped to their domains. Each of [pinFor] is a `p`
+/// tag: the servers pin the blob for those pubkeys instead of the signer
+/// (Blob pinning BUD).
 Nip01Event uploadAuthorization({
   required String pubkey,
   required String sha256,
   required Iterable<String> servers,
   required int createdAt,
   required Duration validity,
+  Iterable<String> pinFor = const [],
 }) => Nip01Event(
   pubKey: pubkey,
   kind: blossomAuthorizationKind,
@@ -52,6 +55,7 @@ Nip01Event uploadAuthorization({
     ['expiration', '${createdAt + validity.inSeconds}'],
     for (final domain in servers.map((s) => Uri.parse(s).host).toSet())
       ['server', domain],
+    for (final pubkey in pinFor) ['p', pubkey],
   ],
 );
 

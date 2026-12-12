@@ -118,6 +118,42 @@ void main() {
       expect(QueuedBlobUpload.fromMap(map).rejectedServers, isEmpty);
     });
 
+    test('toMap → fromMap roundtrip keeps pinFor and its key', () {
+      final original = QueuedBlobUpload(
+        sha256: 'b' * 64,
+        pubkey: 'alice',
+        pinFor: const ['bob', 'carol'],
+        contentType: null,
+        servers: const [],
+        ackedServers: const [],
+        lastErrors: const {},
+        attempts: 0,
+        firstAttemptAt: null,
+        lastAttemptAt: null,
+        nextAttemptAt: 0,
+        deliveredAt: null,
+        createdAt: 0,
+      );
+      final restored = QueuedBlobUpload.fromMap(original.toMap());
+      expect(restored.pinFor, ['bob', 'carol']);
+      expect(restored.key, 'alice|${'b' * 64}|p:bob,carol');
+      expect(restored.copyWith(attempts: 1).pinFor, ['bob', 'carol']);
+    });
+
+    test('fromMap reads records stored before pinFor', () {
+      final map = _base().toMap()..remove('pinFor');
+      final restored = QueuedBlobUpload.fromMap(map);
+      expect(restored.pinFor, isEmpty);
+      expect(restored.key, 'a' * 64);
+    });
+
+    test('keyFor sorts and deduplicates pinFor', () {
+      expect(
+        QueuedBlobUpload.keyFor(sha256: 's', pinFor: ['C', 'b', 'c']),
+        's|p:b,c',
+      );
+    });
+
     test('copyWith clearDelivered forces null even when arg is non-null', () {
       final delivered = _base(deliveredAt: 42);
       final cleared = delivered.copyWith(clearDelivered: true);

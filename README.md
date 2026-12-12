@@ -196,15 +196,16 @@ await outbox.enqueue(
 );
 ```
 
-Only Blossom leaves are accepted: `explicit`, `blossom`, `union` and
-`fallback`. A relay leaf such as `UrlSet.dm` throws `ArgumentError`.
+Only Blossom leaves are accepted: `explicit`, `blossom`, `blossomInbox`,
+`union` and `fallback`. A relay leaf such as `UrlSet.dm` throws
+`ArgumentError`.
 
 A set that needs a lookup is stored as is, so `enqueue()` works offline even
 when the server list was never fetched. The worker resolves it before the
 first upload:
 
-- `withNdk` reads kind 10063 through NDK, cache first, on the owner's NIP-65
-  write relays and `serverListDiscoveryRelays` (default
+- `withNdk` reads kind 10063 and 11708 through NDK, cache first, on the
+  owner's NIP-65 write relays and `serverListDiscoveryRelays` (default
   `defaultIndexerRelays`). With the default constructor, pass a
   `serverListFn`. Without one, a set that needs a lookup throws `StateError`.
 - Resolution runs once. The servers it yields are frozen into
@@ -280,7 +281,40 @@ Pass `pubkey` to `upload()` to bind an entry to a nostr account:
 
 With the default constructor, pass `signEvent` to sign as the entry's
 `pubkey`, and `canSignFor` to get the deferral. Without `signEvent`, `upload()`
-and `enqueue()` with a `pubkey` throw `StateError`.
+and `enqueue()` with a `pubkey` throw `StateError`, unless they pin for others.
+
+### Pinning for others
+
+Pass `pinFor` to `upload()` or `enqueue()` to have the servers pin the blob for
+those pubkeys rather than for the signer
+([Blob pinning](https://openspecs.uid.ovh/spec/npub1kg4sdvz3l4fr99n2jdz2vdxe2mpacva87hkdetv76ywacsfq5leqquw5te/bud-blob-pinning)).
+This is how a blob reaches a recipient's
+[inbox servers](https://openspecs.uid.ovh/spec/npub1kg4sdvz3l4fr99n2jdz2vdxe2mpacva87hkdetv76ywacsfq5leqquw5te/bud-inbox-servers):
+
+```dart
+await outbox.upload(
+  sha256: sha,
+  pubkey: sender,
+  pinFor: [recipient],
+  serverSet: UrlSet.fallback([
+    UrlSet.blossomInbox(recipient), // kind 11708
+    UrlSet.blossom(recipient), // kind 10063
+    UrlSet.explicit(['https://blossom.primal.net']),
+  ]),
+);
+```
+
+- The authorization carries one `p` tag per pubkey of `pinFor`.
+- The signer gets no pin, so every attempt is signed by a throwaway key, even
+  for an entry bound to a `pubkey`: the server never learns who sent the
+  blob. Such an entry needs no `signEvent` and is never deferred.
+- `pinFor` is part of the record key, sorted and deduplicated, after the
+  pubkey and the sha256. Queue a blob once per recipient: a server may refuse
+  a `p` tag naming someone who is not its user, and each recipient has its own
+  servers. `get()`, `watch()`, `reupload()` and `remove()` take the same
+  `pinFor`.
+- Each such record holds its own pin on the blob, so one recipient's delivery
+  never releases the pin of another still pending.
 
 ### Removing entries
 
@@ -351,8 +385,8 @@ The shim talks to Blossom servers itself, over `package:http`, not through
 3. Sends `PUT /upload` to the targets that did not refuse, with `X-SHA-256`
    and `Content-Type` (BUD-02). Any 2xx is an ack.
 
-An account-bound entry is signed by its account, an account-less one by a key
-generated for that attempt. With a remote signer, that is one prompt per
+An account-bound entry is signed by its account, an account-less one, or one
+that pins for others, by a key generated for that attempt. With a remote signer, that is one prompt per
 attempt, however many servers it reaches.
 
 Neither the signature nor the upload has a timeout. A remote signer may wait

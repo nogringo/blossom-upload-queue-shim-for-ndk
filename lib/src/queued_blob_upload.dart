@@ -32,8 +32,16 @@ class QueuedBlobUpload {
   /// two accounts yields two independent entries.
   ///
   /// When non-null the shim signs every attempt with this account's signer,
-  /// not with whichever account happens to be logged in when the retry fires.
+  /// not with whichever account happens to be logged in when the retry fires,
+  /// unless [pinFor] is set.
   final String? pubkey;
+
+  /// Pubkeys the servers pin the blob for (Blob pinning BUD), sorted. Each one
+  /// is a `p` tag of the authorization, and the signer gets no pin, so every
+  /// attempt is signed by a throwaway key, whatever [pubkey] is. Empty pins
+  /// the blob for the signer. Part of the record key, so one blob can be sent
+  /// to each recipient's servers under its own entry.
+  final List<String> pinFor;
 
   /// MIME type to forward to the Blossom server, if any. Looked up from the
   /// cache descriptor at `upload()` time when the caller does not provide one.
@@ -117,6 +125,7 @@ class QueuedBlobUpload {
     required this.deliveredAt,
     required this.createdAt,
     this.pubkey,
+    this.pinFor = const [],
     this.forcedServers,
     this.pendingServerSet,
     this.resolutionAttempts = 0,
@@ -125,13 +134,26 @@ class QueuedBlobUpload {
   });
 
   /// The store key for this entry.
-  String get key => keyFor(sha256: sha256, pubkey: pubkey);
+  String get key => keyFor(sha256: sha256, pubkey: pubkey, pinFor: pinFor);
 
-  /// Builds the store key for a (blob, account) pair: `pubkey|sha256`
-  /// when bound to an account, the bare sha256 otherwise. Account-less entries
-  /// keep their pre-0.5.0 key so existing databases keep working.
-  static String keyFor({required String sha256, String? pubkey}) =>
-      pubkey == null ? sha256 : '$pubkey|$sha256';
+  /// Builds the store key for a (blob, account, pins) triple: `pubkey|sha256`
+  /// when bound to an account, the bare sha256 otherwise, followed by
+  /// `|p:` and the sorted [pinFor] joined by commas when there are any.
+  /// Account-less entries keep their pre-0.5.0 key so existing databases keep
+  /// working.
+  static String keyFor({
+    required String sha256,
+    String? pubkey,
+    Iterable<String> pinFor = const [],
+  }) {
+    final base = pubkey == null ? sha256 : '$pubkey|$sha256';
+    final pins = normalizePinFor(pinFor);
+    return pins.isEmpty ? base : '$base|p:${pins.join(',')}';
+  }
+
+  /// [pinFor] lowercased, deduplicated and sorted, as records hold it.
+  static List<String> normalizePinFor(Iterable<String> pinFor) =>
+      ({for (final p in pinFor) p.toLowerCase()}.toList()..sort());
 
   /// `pending` while any server still owes an answer, then `rejected` if one
   /// refused the blob for good, `delivered` otherwise.
@@ -180,6 +202,7 @@ class QueuedBlobUpload {
     return QueuedBlobUpload(
       sha256: sha256,
       pubkey: pubkey,
+      pinFor: pinFor,
       contentType: clearContentType ? null : (contentType ?? this.contentType),
       servers: servers ?? this.servers,
       ackedServers: ackedServers ?? this.ackedServers,
@@ -209,6 +232,7 @@ class QueuedBlobUpload {
     return {
       'sha256': sha256,
       'pubkey': pubkey,
+      'pinFor': pinFor,
       'contentType': contentType,
       'servers': servers,
       'ackedServers': ackedServers,
@@ -232,6 +256,7 @@ class QueuedBlobUpload {
     return QueuedBlobUpload(
       sha256: map['sha256'] as String,
       pubkey: map['pubkey'] as String?,
+      pinFor: (map['pinFor'] as List?)?.cast<String>() ?? const [],
       contentType: map['contentType'] as String?,
       servers: (map['servers'] as List).cast<String>(),
       ackedServers: (map['ackedServers'] as List).cast<String>(),
